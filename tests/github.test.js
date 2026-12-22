@@ -1,0 +1,178 @@
+// Several phones share one repository, through the real synchronisation code.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { FakeGitHub } from './fake-github.js';
+import { GitHubStore } from '../docs/js/data/GitHubStore.js';
+import { MemoryStore } from '../docs/js/data/LocalStore.js';
+import { Repository } from '../docs/js/data/Repository.js';
+import { SyncClient } from '../docs/js/data/SyncClient.js';
+import { readInvitation, writeInvitation } from '../docs/js/data/invitation.js';
+import { Recipe } from '../docs/js/domain/Recipe.js';
+import { Ingredient } from '../docs/js/domain/Ingredient.js';
+import { MealPlan } from '../docs/js/domain/MealPlan.js';
+import { ShoppingItem } from '../docs/js/domain/ShoppingItem.js';
+
+const good = { repo: 'theo/donnees', token: 'github_pat_good' };
+
+async function phone(github, name) {
+  const device = { offline: false };
+  const store = new MemoryStore();
+  const api = new GitHubStore({ fetcher: (...args) => (device.offline ? Promise.reject(new TypeError('offline')) : github.fetch(...args)), pause: () => Promise.resolve() });
+  await api.attach(store);
+  await api.connect(good);
+  const repository = new Repository(store, () => name);
+  const client = new SyncClient(repository, api);
+  return Object.assign(device, { store, api, repository, client, sync: async () => { await client.sync(); return client.status; }, titles: () => repository.recipes().map((recipe) => recipe.title) });
+}
+const recipe = (title, extra = {}) => new Recipe({ title, courses: ['main'], servings: 4, ingredients: [{ ingredientId: 'carotte', quantity: 1, unit: 'kg' }], ...extra });
+
+test('a recipe added on one phone appears on the other', async () => {
+  const github = new FakeGitHub();
+  const [theo, lea] = [await phone(github, 'Théo'), await phone(github, 'Léa')];
+  let news = [];
+  await lea.repository.saveRecipe(recipe('Purée')); assert.equal(await lea.sync(), 'synced');
+  lea.client.addEventListener('news', (event) => { news = event.recipes; });
+  await theo.sync();
+  await theo.repository.saveRecipe(recipe('Soupe')); assert.equal(await theo.sync(), 'synced');
+  assert.equal(await lea.sync(), 'synced');
+  assert.deepEqual(lea.titles(), ['Purée', 'Soupe']);
+  assert.equal(news[0].createdBy, 'Théo');
+  assert.equal(lea.repository.dirtyRecords().length, 0);
+  assert.match(github.commits.get(github.head).message, /Théo : Soupe/);
+});
+
+test('checking for news costs a single light request', async () => {
+  const github = new FakeGitHub();
+  const theo = await phone(github, 'Théo');
+  await theo.repository.saveRecipe(recipe('Soupe')); await theo.sync();
+  github.log.length = 0;
+  await theo.sync();
+  assert.deepEqual(github.log, ['GET /repos/theo/donnees/git/ref/heads/main']);
+});
+
+test('two phones writing at the same instant both succeed', async () => {
+  const github = new FakeGitHub();
+  const phones = await Promise.all(['A', 'B', 'C', 'D'].map((name) => phone(github, name)));
+  for (const [i, device] of phones.entries()) await device.repository.saveRecipe(recipe(`Plat ${i}`));
+  assert.deepEqual(await Promise.all(phones.map((device) => device.sync())), ['synced', 'synced', 'synced', 'synced']);
+  for (const device of phones) { await device.sync(); assert.deepEqual(device.titles(), ['Plat 0', 'Plat 1', 'Plat 2', 'Plat 3']); }
+  const revisions = [...github.files()].filter(([path]) => path.startsWith('recettes/')).map(([path]) => JSON.parse(github.read(path))[0].rev);
+  assert.equal(new Set(revisions).size, 4);
+});
+
+test('the same recipe edited twice offline is kept in both versions', async () => {
+  const github = new FakeGitHub();
+  const [theo, lea] = [await phone(github, 'Théo'), await phone(github, 'Léa')];
+  const soup = recipe('Soupe');
+  await theo.repository.saveRecipe(soup); await theo.sync(); await lea.sync();
+  theo.offline = true; lea.offline = true;
+  for (const [device, title] of [[theo, 'Soupe épicée'], [lea, 'Soupe douce']]) await device.repository.save('recipe', new Recipe({ ...device.repository.get('recipe', soup.id), title }));
+  assert.equal(await theo.sync(), 'offline');
+  assert.equal(theo.repository.dirtyRecords().length, 1);
+  theo.offline = false; lea.offline = false;
+  await theo.sync(); await lea.sync(); await theo.sync();
+  for (const device of [theo, lea]) assert.deepEqual(device.titles(), ['Soupe douce (version de Léa)', 'Soupe épicée']);
+});
+
+test('a commit whose answer was lost is not duplicated', async () => {
+  const github = new FakeGitHub();
+  const theo = await phone(github, 'Théo');
+  await theo.repository.saveRecipe(recipe('Soupe'));
+  const { fetcher } = theo.api;
+  theo.api.fetcher = async (url, options) => { const response = await fetcher(url, options); if (options.method === 'PATCH') throw new TypeError('lost'); return response; };
+  assert.equal(await theo.sync(), 'offline');
+  theo.api.fetcher = fetcher;
+  assert.equal(await theo.sync(), 'synced');
+  assert.deepEqual(theo.titles(), ['Soupe']);
+  assert.equal(theo.repository.dirtyRecords().length, 0);
+});
+
+test('two people tick different lines of the same list', async () => {
+  const github = new FakeGitHub();
+  const [theo, lea] = [await phone(github, 'Théo'), await phone(github, 'Léa')];
+  const soup = recipe('Soupe', { ingredients: [{ ingredientId: 'carotte', quantity: 1, unit: 'kg' }, { ingredientId: 'oignon', quantity: 1, unit: 'piece' }] });
+  await theo.repository.saveRecipe(soup);
+  const plan = new MealPlan({ name: 'Semaine', date: '2026-12-22', meals: [{ recipeId: soup.id, servings: 4 }] });
+  await theo.repository.save('plan', plan); await theo.sync(); await lea.sync();
+  for (const [device, i] of [[theo, 0], [lea, 1]]) await device.repository.toggleItem(device.repository.shoppingList(plan).groups[0].lines[i], plan.id);
+  await lea.repository.save('item', new ShoppingItem({ planId: plan.id, label: 'Pain' }));
+  await Promise.all([theo.sync(), lea.sync()]); await theo.sync(); await lea.sync();
+  for (const device of [theo, lea]) { const list = device.repository.shoppingList(plan); assert.equal(list.total, 3); assert.equal(list.remaining, 1); }
+  await theo.repository.removePlan(plan); await theo.sync(); await lea.sync();
+  assert.equal(lea.repository.plans().length, 0);
+  assert.equal(lea.repository.all('item').length, 0);
+});
+
+test('an aisle corrected by someone is not undone by an older phone', async () => {
+  const github = new FakeGitHub();
+  const [theo, lea] = [await phone(github, 'Théo'), await phone(github, 'Léa')];
+  await theo.repository.saveRecipe(recipe('Soupe')); await theo.sync();
+  await theo.repository.save('ingredient', new Ingredient({ ...theo.repository.get('ingredient', 'carotte'), aisle: 'frozen' })); await theo.sync();
+  await lea.repository.saveRecipe(recipe('Purée')); await lea.sync();
+  assert.equal(lea.repository.get('ingredient', 'carotte').aisle, 'frozen');
+  assert.deepEqual(lea.titles(), ['Purée', 'Soupe']);
+});
+
+test('large first download, with and without grouped reading', async () => {
+  for (const graphql of [true, false]) {
+    const github = new FakeGitHub({ graphql });
+    const theo = await phone(github, 'Théo');
+    for (let i = 0; i < 230; i += 1) await theo.repository.saveRecipe(recipe(`Plat ${i}`));
+    await theo.sync();
+    const lea = await phone(github, 'Léa');
+    github.log.length = 0;
+    await lea.sync();
+    assert.equal(lea.titles().length, 230);
+    if (graphql) assert.ok(github.log.length <= 6, github.log.join());
+  }
+});
+
+test('a file damaged by hand does not block the others', async () => {
+  const github = new FakeGitHub();
+  const theo = await phone(github, 'Théo');
+  const soup = recipe('Soupe');
+  await theo.repository.saveRecipe(soup); await theo.sync();
+  github.write(`recettes/${soup.id}.json`, '[{ oops');
+  await theo.repository.saveRecipe(recipe('Purée'));
+  assert.equal(await theo.sync(), 'synced');
+  assert.deepEqual(theo.titles(), ['Purée', 'Soupe']);
+});
+
+test('photos travel too, once', async () => {
+  const github = new FakeGitHub();
+  const [theo, lea] = [await phone(github, 'Théo'), await phone(github, 'Léa')];
+  const id = crypto.randomUUID();
+  const bytes = new Uint8Array(100_000).map((_, i) => i % 251);
+  await theo.store.putPhoto(id, new Blob([bytes], { type: 'image/jpeg' }));
+  assert.equal(await theo.sync(), 'synced');
+  assert.equal((await theo.store.pendingPhotos()).length, 0);
+  await theo.api.putPhoto(id, new Blob([bytes]));
+  assert.deepEqual(new Uint8Array(await (await lea.api.getPhoto(id)).arrayBuffer()), bytes);
+});
+
+test('wrong, read-only or public access is explained', async () => {
+  const connect = (options, access = good) => { const api = new GitHubStore({ fetcher: new FakeGitHub(options).fetch }); return api.connect(access); };
+  await assert.rejects(connect({}, { ...good, token: 'bad' }), { status: 401 });
+  await assert.rejects(connect({}, { ...good, repo: 'theo/autre' }), { status: 404 });
+  await assert.rejects(connect({ readOnly: true }), /Read and write/);
+  await assert.rejects(connect({ isPrivate: false }), /privé/);
+});
+
+test('a revoked token signs the phone out without losing its work', async () => {
+  const github = new FakeGitHub();
+  const theo = await phone(github, 'Théo');
+  await theo.repository.saveRecipe(recipe('Soupe'));
+  github.token = 'github_pat_new';
+  assert.equal(await theo.sync(), 'signed-out');
+  await theo.api.connect({ ...good, token: 'github_pat_new' });
+  assert.equal(await theo.sync(), 'synced');
+  assert.ok([...github.files().keys()].some((path) => path.startsWith('recettes/')));
+});
+
+test('invitations', () => {
+  const code = writeInvitation(good);
+  assert.deepEqual(readInvitation(code), good);
+  assert.deepEqual(readInvitation(`Rejoins-nous : https://theo.github.io/nos-recettes/#${code} !`), good);
+  assert.equal(readInvitation('bonjour'), null);
+  assert.equal(readInvitation('NR1-abc'), null);
+});

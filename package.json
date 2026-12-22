@@ -1,0 +1,12 @@
+{
+  "name": "nos-recettes",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Shared recipe box: installable web app hosted by GitHub Pages, data in a private repository",
+  "scripts": {
+    "stamp": "node scripts/stamp.mjs",
+    "test": "node --test tests/*.test.js",
+    "start": "npm run stamp && npx --yes http-server docs -c-1 -p 8080"
+  }
+}
