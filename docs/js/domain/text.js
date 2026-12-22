@@ -48,3 +48,6 @@ export function localDate(date = new Date()) {
   const pad = (n) => String(n).padStart(2, '0');
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 }
+
+/** "2026-12-22" -> "22 décembre". */
+export const readableDate = (date) => new Intl.DateTimeFormat('fr-BE', { day: 'numeric', month: 'long' }).format(new Date(`${date}T12:00`));

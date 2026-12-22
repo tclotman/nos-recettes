@@ -1,10 +1,14 @@
-// The four kinds of shared objects. The same classes validate them in the forms and before they are shared.
+// The kinds of shared objects. The same classes validate them in the forms and before they are shared.
 import { Ingredient } from './Ingredient.js';
 import { Recipe } from './Recipe.js';
 import { MealPlan } from './MealPlan.js';
 import { ShoppingItem } from './ShoppingItem.js';
+import { CookedMeal } from './CookedMeal.js';
 
-export const KINDS = { ingredient: Ingredient, recipe: Recipe, plan: MealPlan, item: ShoppingItem };
+export const KINDS = { ingredient: Ingredient, recipe: Recipe, plan: MealPlan, item: ShoppingItem, cooked: CookedMeal };
+
+/** Only visible to the people of the same household. Everything else is common to all members. */
+export const HOUSEHOLD_KINDS = ['plan', 'item', 'cooked'];
 
 /** Order in which changes are sent: an ingredient must exist before a recipe that uses it. */
 export const KIND_ORDER = Object.keys(KINDS);

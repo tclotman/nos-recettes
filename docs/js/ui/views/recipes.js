@@ -1,8 +1,8 @@
 import { h, icon, chip, stepper, busy } from '../dom.js';
-import { COURSES } from '../../domain/Recipe.js';
+import { COURSES, Recipe } from '../../domain/Recipe.js';
 import { SEASONS, currentSeason } from '../../domain/seasons.js';
 import { formatQuantity } from '../../domain/units.js';
-import { fold, capitalize } from '../../domain/text.js';
+import { fold, capitalize, localDate, readableDate } from '../../domain/text.js';
 
 export function duration(minutes) {
   if (!minutes) return '';
@@ -79,6 +79,9 @@ export function recipeView(app, id) {
     const recipe = app.repository.get('recipe', id);
     if (!recipe) { node.replaceChildren(h('div', { class: 'empty' }, h('h2', null, "Cette recette n'existe plus"), h('a', { class: 'button', href: '#recettes' }, 'Voir les recettes'))); return; }
     const record = app.repository.record('recipe', id);
+    const today = localDate();
+    const cookedToday = Boolean(app.repository.get('cooked', `${id}:${today}`));
+    const lastEaten = app.repository.lastEaten(id);
     servings ??= recipe.servings;
     const lines = h('ul', { class: 'ingredients' });
     const fill = () => {
@@ -101,6 +104,11 @@ export function recipeView(app, id) {
         h('p', { class: 'facts' }, recipe.seasons.length ? `Saison : ${recipe.seasons.map((season) => SEASONS[season].toLowerCase()).join(', ')}` : "Convient toute l'année"),
         recipe.tags.length > 0 && h('p', { class: 'tags' }, recipe.tags.map((tag) => h('span', null, tag))),
         h('button', { class: 'button primary wide', onclick: () => { app.planner.add(recipe, servings); app.toast('Ajoutée au menu en préparation.', 'Voir le menu', '#menu'); } }, 'Ajouter au menu'),
+        h('button', { class: 'button wide', 'aria-pressed': String(cookedToday), onclick: busy(async () => {
+          await app.repository.toggleCooked(id, today);
+          app.toast(cookedToday ? "Retirée de l'historique de ton foyer." : "Ajoutée à l'historique de ton foyer.");
+        }, app.fail) }, cookedToday ? "Cuisinée aujourd'hui, annuler" : "Je l'ai cuisinée"),
+        lastEaten && h('p', { class: 'facts' }, `Dernière fois dans ton foyer : ${lastEaten === today ? "aujourd'hui" : readableDate(lastEaten)}`),
         h('div', { class: 'section-head' }, h('h2', null, 'Ingrédients'), h('div', { class: 'for' }, h('span', null, 'Personnes'), stepper({ id: 'servings', label: 'personnes', value: servings, min: 1, onchange: (value) => { servings = value; fill(); } }))),
         recipe.yieldNote && h('p', { class: 'facts' }, `Recette d'origine : ${recipe.yieldNote}`),
         lines,
@@ -110,13 +118,9 @@ export function recipeView(app, id) {
           source && ['. ', h('a', { href: recipe.sourceUrl, target: '_blank', rel: 'noopener noreferrer' }, `Voir la source (${recipe.sourceAuthor || source})`)]),
         recipe.notes.length > 0 && h('details', { class: 'notes' }, h('summary', null, 'Remarques sur cette fiche'), h('ul', { class: 'tips' }, recipe.notes.map((note) => h('li', null, note)))),
         h('div', { class: 'buttons' },
-          h('a', { class: 'button', href: `#modifier-${id}` }, 'Modifier'),
-          h('button', { class: 'button danger', onclick: busy(async () => {
-            if (!await app.confirm(`Supprimer « ${recipe.title} » ?`, 'La recette disparaîtra pour tout le monde.', 'Supprimer')) return;
-            await app.repository.remove('recipe', id);
-            app.navigate('#recettes');
-            app.toast('Recette supprimée.');
-          }, app.fail) }, 'Supprimer'))),
+          app.repository.isMine(id)
+            ? h('a', { class: 'button', href: `#modifier-${id}` }, 'Corriger ma recette')
+            : h('button', { class: 'button', onclick: () => { app.setDraft({ recipe: new Recipe({ ...recipe.toJSON(), title: `${recipe.title} (ma version)` }), ingredients: [], photo: null }); app.navigate('#nouvelle'); } }, 'Créer ma version'))),
     );
   }
   update();

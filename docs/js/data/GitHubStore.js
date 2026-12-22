@@ -1,6 +1,8 @@
 import { KIND_ORDER, toEntity } from '../domain/records.js';
+import { fold } from '../domain/text.js';
 import { ApiError } from './ApiError.js';
-import { isDataPath, pathOf, photoPath, readFile, writeFile } from './layout.js';
+import { seal, unseal } from './household.js';
+import { isDataPath, isOldMenuPath, isPrivateKind, isPrivatePath, pathOf, photoPath, readFile, writeFile } from './layout.js';
 
 const API = 'https://api.github.com';
 const ID = /^[a-z0-9][a-z0-9:-]{0,160}$/;
@@ -29,6 +31,8 @@ function check({ kind, id, data, deleted }) {
   return { data: JSON.parse(JSON.stringify(entity)), references: kind === 'recipe' ? entity.ingredients.map((line) => line.ingredientId) : [] };
 }
 
+const EMPTY = { layout: 2, commit: null, parent: null, files: {}, oldMenus: [] };
+
 /**
  * Uses a private GitHub repository as the shared database.
  * Each synchronisation is at most one commit. Git refuses a commit that is not based on the latest one,
@@ -36,7 +40,8 @@ function check({ kind, id, data, deleted }) {
  */
 export class GitHubStore {
   #access = null; // {repo, token, branch}
-  #snapshot = { commit: null, parent: null, files: {} }; // files: path -> {sha, records}
+  #household = null; // {id, name, key}
+  #snapshot = { ...EMPTY }; // files: path -> {sha, records}
 
   constructor({ fetcher = (...args) => fetch(...args), pause = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); }) } = {}) {
     this.fetcher = fetcher;
@@ -44,12 +49,24 @@ export class GitHubStore {
   }
 
   get access() { return this.#access; }
+  get household() { return this.#household; }
 
   /** Restores what this phone already knows. */
   async attach(store) {
     this.store = store;
     this.#access = (await store.getMeta('access')) ?? null;
-    this.#snapshot = (await store.getMeta('snapshot')) ?? this.#snapshot;
+    this.#household = (await store.getMeta('household')) ?? null;
+    const snapshot = await store.getMeta('snapshot');
+    // A snapshot made by the first version is read again, to find the menus it left in the open.
+    if (snapshot) this.#snapshot = snapshot.layout === EMPTY.layout ? snapshot : { ...EMPTY, files: snapshot.files };
+  }
+
+  /** Changes whose menus this phone reads and writes. */
+  async setHousehold(household) {
+    this.#household = household;
+    await this.store?.setMeta('household', household);
+    const files = Object.fromEntries(Object.entries(this.#snapshot.files).filter(([path]) => !isPrivatePath(path)));
+    await this.#keep({ ...this.#snapshot, commit: null, parent: null, files });
   }
 
   async #request(method, path, { body, access = this.#access, accept = 'application/vnd.github+json', cache = 'no-store', allow = [] } = {}) {
@@ -66,7 +83,7 @@ export class GitHubStore {
     const message = (await response.json().catch(() => ({}))).message ?? '';
     if (response.status === 401) throw new ApiError(401, "Le code d'invitation n'est plus valable. Demande le nouveau code.");
     if (response.status === 429 || (response.status === 403 && /rate limit|abuse/i.test(message))) throw new ApiError(429, 'GitHub demande une pause. La mise à jour reprendra toute seule.');
-    if (response.status === 403) throw new ApiError(403, "Le jeton n'a pas le droit d'écrire dans le dépôt. Il lui faut « Contents : Read and write ».");
+    if (response.status === 403) throw new ApiError(403, "Le jeton n'a pas le droit d'écrire dans le dépôt. Il lui faut « Contents : Read and write ».");
     if (response.status === 404) throw new ApiError(404, "Le dépôt des recettes est introuvable, ou ce code n'y donne pas accès.");
     throw new ApiError(response.status, `GitHub a refusé la demande (${response.status}). Réessaie dans un instant.`);
   }
@@ -81,7 +98,7 @@ export class GitHubStore {
     // Creating this small file also proves that the token may write, and gives an empty repository its first commit.
     const content = toBase64(new TextEncoder().encode('{ "format": "nos-recettes/1" }\n'));
     await this.#request('PUT', `/repos/${repo}/contents/nos-recettes.json`, { access, body: { message: 'Prépare le dépôt', content }, allow: [409, 422] });
-    if (this.store && (await this.store.getMeta('access'))?.repo !== repo) this.#snapshot = { commit: null, parent: null, files: {} };
+    if (this.store && (await this.store.getMeta('access'))?.repo !== repo) this.#snapshot = { ...EMPTY };
     this.#access = access;
     await this.store?.setMeta('access', access);
   }
@@ -116,20 +133,21 @@ export class GitHubStore {
     if (head === this.#snapshot.commit) return;
     if (head === this.#snapshot.parent) return; // GitHub has not caught up with our own last commit yet
     const { tree } = await (await this.#request('GET', this.#path(`/git/trees/${head}?recursive=1`))).json();
-    const entries = tree.filter((entry) => entry.type === 'blob' && isDataPath(entry.path));
+    const entries = tree.filter((entry) => entry.type === 'blob' && isDataPath(entry.path, this.#household?.id));
     const changed = entries.filter((entry) => this.#snapshot.files[entry.path]?.sha !== entry.sha);
     const texts = await this.#texts([...new Set(changed.map((entry) => entry.sha))]);
     const files = {};
     for (const { path, sha } of entries) {
       if (!texts.has(sha)) { files[path] = this.#snapshot.files[path]; continue; }
       try {
-        files[path] = { sha, records: readFile(texts.get(sha)) };
+        files[path] = { sha, records: readFile(isPrivatePath(path) ? await unseal(this.#household, path, texts.get(sha)) : texts.get(sha)) };
       } catch (error) {
         console.warn(`Unreadable file ignored: ${path}`, error);
         files[path] = { sha, records: this.#snapshot.files[path]?.records ?? [], broken: true };
       }
     }
-    await this.#keep({ commit: head, parent: null, files });
+    const oldMenus = tree.filter((entry) => entry.type === 'blob' && isOldMenuPath(entry.path)).map((entry) => entry.path);
+    await this.#keep({ ...EMPTY, commit: head, files, oldMenus });
   }
 
   async #keep(snapshot) {
@@ -137,24 +155,41 @@ export class GitHubStore {
     await this.store?.setMeta('snapshot', snapshot);
   }
 
-  /** Receives local changes and returns the outcome of each, plus every record newer than `since`. */
+  /**
+   * Receives local changes and returns the outcome of each, plus every record newer than `since`.
+   * Shared and private records are numbered separately: a phone cannot see how far other households have counted.
+   */
   async sync({ since, changes, author }) {
+    if (!this.#household) throw new Error('A household is needed before synchronising');
+    const seen = { shared: 0, ...(since?.household === this.#household.id ? since : { shared: since?.shared ?? 0 }) };
     const checked = changes.map((change) => ({ ...change, ...check(change) }));
     for (let attempt = 0; ; attempt += 1) {
       await this.#pull();
       const { results, touched, message } = this.#prepare(checked, author);
-      if (!touched.size || await this.#commit(touched, message)) {
-        const all = Object.values(this.#snapshot.files).flatMap((file) => file.records);
-        return { results, records: all.filter((record) => record.rev > since), rev: all.reduce((max, record) => Math.max(max, record.rev), since) };
+      if ((!touched.size && !this.#snapshot.oldMenus.length) || await this.#commit(touched, message)) {
+        const last = this.#lastRevisions();
+        return {
+          results,
+          records: this.#records().filter((record) => record.rev > ((isPrivateKind(record.kind) ? seen.private : seen.shared) ?? 0)),
+          cursor: { shared: Math.max(seen.shared, last.shared), household: this.#household.id, private: Math.max(seen.private ?? 0, last.private) },
+        };
       }
       if (attempt + 1 >= MAX_ATTEMPTS) throw new ApiError(503, "Beaucoup de changements arrivent en même temps. La mise à jour reprendra toute seule.");
       await this.pause(300 * 2 ** attempt * (0.5 + Math.random()));
     }
   }
 
+  #records() { return Object.values(this.#snapshot.files).flatMap((file) => file.records); }
+
+  #lastRevisions() {
+    const last = { shared: 0, private: 0 };
+    for (const { kind, rev } of this.#records()) { const space = isPrivateKind(kind) ? 'private' : 'shared'; last[space] = Math.max(last[space], rev); }
+    return last;
+  }
+
   #prepare(changes, author) {
-    const records = new Map(Object.values(this.#snapshot.files).flatMap((file) => file.records).map((record) => [`${record.kind}/${record.id}`, record]));
-    const rev = [...records.values()].reduce((max, record) => Math.max(max, record.rev), 0) + 1;
+    const records = new Map(this.#records().map((record) => [`${record.kind}/${record.id}`, record]));
+    const last = this.#lastRevisions();
     const now = new Date().toISOString();
     const arriving = new Set(changes.filter((change) => change.kind === 'ingredient' && !change.error).map((change) => change.id));
     const touched = new Map(); // path -> records of the new file
@@ -165,13 +200,17 @@ export class GitHubStore {
       const current = records.get(key);
       if (change.error) return { status: 'rejected', error: change.error };
       const missing = change.references.find((id) => !arriving.has(id) && !(records.get(`ingredient/${id}`) && !records.get(`ingredient/${id}`).deleted));
-      if (missing) return { status: 'rejected', error: `L'ingrédient « ${missing} » n'existe pas dans la base.` };
+      if (missing) return { status: 'rejected', error: `L'ingrédient « ${missing} » n'existe pas dans la base.` };
+      // Recipes are never deleted, and only their author corrects them: anyone else's version becomes a new recipe.
+      if (change.kind === 'recipe' && change.deleted) return current ? { status: 'conflict', record: current } : { status: 'rejected', error: 'Une recette ne peut pas être supprimée.' };
+      if (change.kind === 'recipe' && current && !current.deleted && fold(current.createdBy) !== fold(author)) return { status: 'conflict', record: current };
       // Recipes and ingredients changed by someone else meanwhile are not overwritten.
       // For menus and shopping ticks, the latest action simply wins.
       const strict = change.kind === 'recipe' || change.kind === 'ingredient';
       if (strict && current && current.rev !== change.baseRev) return { status: 'conflict', record: current };
 
-      const path = pathOf(change.kind, change.id);
+      const path = pathOf(change.kind, change.id, this.#household.id);
+      const rev = (isPrivateKind(change.kind) ? last.private : last.shared) + 1;
       if (this.#snapshot.files[path]?.broken) return { status: 'rejected', error: `Le fichier ${path} du dépôt est abîmé. Restaure sa version précédente sur GitHub.` };
       if (!touched.has(path)) touched.set(path, new Map((this.#snapshot.files[path]?.records ?? []).map((record) => [`${record.kind}/${record.id}`, record])));
       const record = {
@@ -179,25 +218,31 @@ export class GitHubStore {
         createdBy: current?.createdBy ?? author, updatedBy: author, createdAt: current?.createdAt ?? now, updatedAt: now, data: change.data,
       };
       touched.get(path).set(key, record);
-      if (change.kind === 'recipe' || change.kind === 'plan') labels.push(`${change.deleted ? 'supprime ' : ''}${change.data.title ?? change.data.name ?? current?.data.title ?? current?.data.name ?? change.id}`);
+      if (change.kind === 'recipe') labels.push(change.data.title);
       return { status: 'ok', rev };
     });
-    const summary = labels.length ? labels.slice(0, 3).join(', ') + (labels.length > 3 ? ` et ${labels.length - 3} autres` : '') : changes.some((change) => change.kind === 'item') ? 'courses' : 'ingrédients';
-    return { results, touched, message: `${author || 'Quelqu’un'} : ${summary}` };
+    // The history is readable by every member: it says nothing about menus, not even whose they are.
+    const shared = [...touched.keys()].some((path) => !isPrivatePath(path));
+    const summary = labels.length ? labels.slice(0, 3).join(', ') + (labels.length > 3 ? ` et ${labels.length - 3} autres` : '') : 'ingrédients';
+    return { results, touched, message: shared ? `${author || 'Quelqu’un'} : ${summary}` : "Mise à jour d'un foyer" };
   }
 
   /** Returns false when someone else was faster. */
   async #commit(touched, message) {
     const parent = this.#snapshot.commit;
-    const written = [...touched].map(([path, map]) => ({ path, records: [...map.values()], content: writeFile(map.values()) }));
+    const written = await Promise.all([...touched].map(async ([path, map]) => {
+      const text = writeFile(map.values());
+      return { path, records: [...map.values()], content: isPrivatePath(path) ? await seal(this.#household, path, text) : text };
+    }));
+    const removed = this.#snapshot.oldMenus.map((path) => ({ path, mode: '100644', type: 'blob', sha: null }));
     const base = await (await this.#request('GET', this.#path(`/git/commits/${parent}`))).json();
-    const tree = await (await this.#request('POST', this.#path('/git/trees'), { body: { base_tree: base.tree.sha, tree: written.map(({ path, content }) => ({ path, mode: '100644', type: 'blob', content })) } })).json();
+    const tree = await (await this.#request('POST', this.#path('/git/trees'), { body: { base_tree: base.tree.sha, tree: [...written.map(({ path, content }) => ({ path, mode: '100644', type: 'blob', content })), ...removed] } })).json();
     const commit = await (await this.#request('POST', this.#path('/git/commits'), { body: { message, tree: tree.sha, parents: [parent] } })).json();
     const moved = await this.#request('PATCH', this.#path(`/git/refs/heads/${this.#access.branch}`), { body: { sha: commit.sha, force: false }, allow: [409, 422] });
     if (!moved.ok) return false;
     const files = { ...this.#snapshot.files };
     for (const { path, records, content } of written) files[path] = { sha: await blobSha(content), records };
-    await this.#keep({ commit: commit.sha, parent, files });
+    await this.#keep({ ...EMPTY, commit: commit.sha, parent, files });
     return true;
   }
 

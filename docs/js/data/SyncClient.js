@@ -36,6 +36,13 @@ export class SyncClient extends EventTarget {
     return this.#running;
   }
 
+  /** Runs an action while no synchronisation is under way. */
+  async exclusive(action) {
+    while (this.#running) await this.#running;
+    this.#running = action().finally(() => { this.#running = null; });
+    return this.#running;
+  }
+
   #setStatus(status, message = '') {
     this.status = status;
     this.message = message;
@@ -69,8 +76,8 @@ export class SyncClient extends EventTarget {
   }
 
   async #exchange() {
-    let since = (await this.store.getMeta('rev')) ?? 0;
-    const firstSync = since === 0;
+    let since = (await this.store.getMeta('cursor')) ?? null;
+    const firstSync = this.repository.recipes().length === 0;
     const news = [];
     let more = true;
     while (more) {
@@ -85,8 +92,8 @@ export class SyncClient extends EventTarget {
         return !local || local.baseRev < record.rev;
       });
       await this.repository.apply(incoming.map((record) => clean(record, this.repository.record(record.kind, record.id)?.version)));
-      since = Math.max(since, answer.rev);
-      await this.store.setMeta('rev', since);
+      since = answer.cursor;
+      await this.store.setMeta('cursor', since);
       more = this.repository.dirtyRecords().length > 0;
     }
     if (news.length) this.dispatchEvent(Object.assign(new Event('news'), { recipes: news }));

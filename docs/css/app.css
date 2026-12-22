@@ -60,6 +60,7 @@ main { padding: 18px var(--side) 32px; }
 .button { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 46px; padding: 9px 18px; border: 2px solid var(--line); border-radius: 23px; background: var(--bg); color: var(--ink); font-weight: 650; text-decoration: none; cursor: pointer; }
 .button.primary { background: var(--yolk); border-color: var(--yolk); color: var(--on-yolk); }
 .button.danger { color: var(--tomato); }
+.button[aria-pressed=true] { background: var(--fill); border-color: var(--link); }
 .button:active { transform: translateY(1px); }
 .button:disabled { opacity: .55; cursor: default; }
 .wide { width: 100%; }
@@ -179,6 +180,10 @@ fieldset { border: 0; margin: 0; padding: 0; display: grid; gap: 8px; }
 .plan > ul { display: grid; gap: 8px; }
 .plan .buttons { margin: 14px 0 18px; }
 
+.plan summary::after, .settings summary::after { content: ''; flex: none; width: 9px; height: 9px; margin: 0 6px 4px auto; border: solid var(--link); border-width: 0 2.5px 2.5px 0; transform: rotate(45deg); }
+details[open] > summary::after { transform: rotate(225deg); margin-bottom: -4px; }
+summary::-webkit-details-marker { display: none; }
+
 /* Shopping */
 .shopping { display: grid; gap: 18px; }
 .progress strong { font: 700 30px/1 var(--title); }
@@ -197,6 +202,9 @@ fieldset { border: 0; margin: 0; padding: 0; display: grid; gap: 8px; }
 .settings details, .settings .members { width: 100%; }
 .settings .hint { overflow-wrap: anywhere; }
 .members li, .aisles li { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 52px; border-bottom: 1px solid var(--line); }
+
+.settings .field { width: 100%; }
+.settings details .form { gap: 14px; justify-items: start; padding: 8px 0; }
 
 /* Messages */
 #toast { position: fixed; inset: auto 16px calc(88px + env(safe-area-inset-bottom)); z-index: 10; display: grid; justify-items: center; pointer-events: none; }

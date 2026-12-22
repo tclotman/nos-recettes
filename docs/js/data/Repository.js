@@ -1,7 +1,9 @@
-import { KIND_ORDER, toEntity } from '../domain/records.js';
+import { HOUSEHOLD_KINDS, KIND_ORDER, toEntity } from '../domain/records.js';
+import { CookedMeal } from '../domain/CookedMeal.js';
 import { Ingredient } from '../domain/Ingredient.js';
 import { ShoppingItem } from '../domain/ShoppingItem.js';
 import { ShoppingList } from '../domain/ShoppingList.js';
+import { fold } from '../domain/text.js';
 
 /**
  * The app's single source of truth. Reads come from memory, writes go to memory and to the
@@ -46,10 +48,25 @@ export class Repository extends EventTarget {
     });
   }
 
-  /** Recipes that appear in a menu of the last days. */
+  /** What the household ate: meals of its saved menus and recipes marked as cooked. */
+  #eaten() {
+    return [...this.plans().flatMap((plan) => plan.meals.map((meal) => ({ recipeId: meal.recipeId, date: plan.date }))), ...this.all('cooked')];
+  }
+
   recentRecipeIds(days, today = new Date()) {
     const limit = new Date(today); limit.setDate(limit.getDate() - days);
-    return new Set(this.plans().filter((plan) => new Date(`${plan.date}T12:00`) >= limit).flatMap((plan) => plan.meals.map((meal) => meal.recipeId)));
+    return new Set(this.#eaten().filter(({ date }) => new Date(`${date}T12:00`) >= limit).map(({ recipeId }) => recipeId));
+  }
+
+  /** Last day the recipe was cooked or on a menu, as YYYY-MM-DD. */
+  lastEaten(recipeId) {
+    return this.#eaten().filter((meal) => meal.recipeId === recipeId).map(({ date }) => date).sort().at(-1) ?? null;
+  }
+
+  /** Recipes can only be corrected by the person who added them. */
+  isMine(recipeId) {
+    const author = this.record('recipe', recipeId)?.createdBy;
+    return author != null && fold(author) === fold(this.memberName());
   }
 
   /** Words that contradict the "vegetarian" tag, e.g. ["lardon"]. */
@@ -66,7 +83,9 @@ export class Repository extends EventTarget {
     await this.#write(entities.map((entity) => ({ kind, id: entity.id, data: JSON.parse(JSON.stringify(entity)), deleted: false })));
   }
 
+  /** Menus and shopping lines can be removed; recipes are there to stay. */
   remove(kind, ...ids) {
+    if (!HOUSEHOLD_KINDS.includes(kind)) throw new Error('Une recette ne peut pas être supprimée.');
     return this.#write(ids.map((id) => ({ kind, id, data: {}, deleted: true })));
   }
 
@@ -104,6 +123,26 @@ export class Repository extends EventTarget {
 
   toggleItem(line, planId) {
     return this.save('item', new ShoppingItem({ id: line.id, planId, label: line.manual ? line.label : null, checked: !line.checked }));
+  }
+
+  /** Marks a recipe as cooked on a day, or takes it back. */
+  toggleCooked(recipeId, date) {
+    const meal = new CookedMeal({ recipeId, date });
+    return this.get('cooked', meal.id) ? this.remove('cooked', meal.id) : this.save('cooked', meal);
+  }
+
+  /**
+   * Forgets the menus, shopping lists and history on this phone, before it opens another household.
+   * The records chosen by `keep` stay and will be sent to the new household.
+   */
+  async resetHousehold(keep = () => false) {
+    const records = HOUSEHOLD_KINDS.flatMap((kind) => [...this.#records[kind].values()]);
+    const kept = records.filter((record) => !record.deleted && keep(record)).map((record) => ({ ...record, rev: 0, baseRev: 0, dirty: true, error: null }));
+    await this.store.removeRecords(records);
+    for (const kind of HOUSEHOLD_KINDS) { this.#records[kind].clear(); this.#entities[kind].clear(); }
+    if (kept.length) await this.store.putRecords(kept);
+    kept.forEach((record) => this.#index(record));
+    this.#changed();
   }
 
   // ---- Synchronisation (used by SyncClient) ----

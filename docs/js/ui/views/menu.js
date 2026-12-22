@@ -3,12 +3,11 @@ import { COURSES } from '../../domain/Recipe.js';
 import { SEASONS, currentSeason } from '../../domain/seasons.js';
 import { MealPlan } from '../../domain/MealPlan.js';
 import { MealPlanner } from '../../domain/MealPlanner.js';
-import { localDate, capitalize } from '../../domain/text.js';
+import { localDate, readableDate } from '../../domain/text.js';
 import { facts } from './recipes.js';
 
 const RECENT_DAYS = 21;
 const DEFAULTS = { count: 4, vegetarianCount: 2, servings: 2, course: 'main', season: 'current', completeMeal: false, avoidRecent: true };
-export const readableDate = (date) => new Intl.DateTimeFormat('fr-BE', { day: 'numeric', month: 'long' }).format(new Date(`${date}T12:00`));
 
 /** The menu being prepared stays on this phone until it is saved and shared. */
 export class MenuDraft {
@@ -105,19 +104,19 @@ export function menuView(app) {
       ...(draft.warnings ?? []).map((warning) => h('p', { class: 'warning' }, warning)),
       h('ul', { class: 'meals' }, slots),
       h('div', { class: 'buttons' },
-        slots.length > 0 && h('button', { type: 'button', class: 'button primary', onclick: busy(async () => { const plan = await planner.save(); app.state.planId = plan.id; app.navigate('#courses'); app.toast('Menu enregistré et partagé.'); }, app.fail) }, 'Enregistrer et voir les courses'),
+        slots.length > 0 && h('button', { type: 'button', class: 'button primary', onclick: busy(async () => { const plan = await planner.save(); app.state.planId = plan.id; app.navigate('#courses'); app.toast('Menu enregistré pour ton foyer.'); }, app.fail) }, 'Enregistrer et voir les courses'),
         h('button', { type: 'button', class: 'button', onclick: () => { planner.set(null); update(); } }, 'Annuler')));
   }
 
   function drawHistory() {
     const plans = app.repository.plans().slice(0, 12);
-    history.replaceChildren(...(plans.length ? [h('h2', null, 'Menus enregistrés'), ...plans.map((plan) => h('details', { class: 'plan' },
+    history.replaceChildren(...(plans.length ? [h('h2', null, app.demo ? 'Menus enregistrés' : `Menus de « ${app.api.household.name} »`), ...plans.map((plan) => h('details', { class: 'plan' },
       h('summary', null, h('strong', null, plan.name), h('small', null, `${plan.meals.length} repas${app.repository.record('plan', plan.id).createdBy ? `, par ${app.repository.record('plan', plan.id).createdBy}` : ''}`)),
       h('ul', null, plan.meals.map((meal) => { const recipe = app.repository.get('recipe', meal.recipeId); return h('li', null, recipe ? h('a', { href: `#recette-${recipe.id}` }, recipe.title) : 'Recette supprimée', h('small', null, ` ${meal.servings} pers.`)); })),
       h('div', { class: 'buttons' },
         h('button', { type: 'button', class: 'button', onclick: () => { app.state.planId = plan.id; app.navigate('#courses'); } }, 'Courses'),
         h('button', { type: 'button', class: 'button', onclick: () => { planner.edit(plan); update(); result.scrollIntoView({ block: 'start' }); } }, 'Modifier'),
-        h('button', { type: 'button', class: 'button danger', onclick: busy(async () => { if (await app.confirm(`Supprimer « ${plan.name} » ?`, 'Le menu et sa liste de courses disparaîtront pour tout le monde.', 'Supprimer')) await app.repository.removePlan(plan); }, app.fail) }, 'Supprimer'))))] : []));
+        h('button', { type: 'button', class: 'button danger', onclick: busy(async () => { if (await app.confirm(`Supprimer « ${plan.name} » ?`, 'Le menu et sa liste de courses disparaîtront pour tout ton foyer.', 'Supprimer', true)) await app.repository.removePlan(plan); }, app.fail) }, 'Supprimer'))))] : []));
   }
 
   function update() {

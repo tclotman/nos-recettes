@@ -1,8 +1,11 @@
 import { GitHubStore } from './data/GitHubStore.js';
+import { createHousehold } from './data/household.js';
 import { readInvitation, writeInvitation } from './data/invitation.js';
 import { LocalStore, MemoryStore } from './data/LocalStore.js';
 import { Repository } from './data/Repository.js';
 import { SyncClient } from './data/SyncClient.js';
+import { HOUSEHOLD_KINDS } from './domain/records.js';
+import { fold } from './domain/text.js';
 import { h, icon } from './ui/dom.js';
 import { plate } from './ui/plate.js';
 import { recipesView, recipeView } from './ui/views/recipes.js';
@@ -33,6 +36,7 @@ class Preferences {
 export class App {
   state = {};
   member = null;
+  households = []; // every household this phone knows; the one in use is api.household
   #photos = new Map(); // photo id -> address usable by the page
   #loading = new Map();
   #draft = null;
@@ -58,14 +62,20 @@ export class App {
     for (const photo of await store.pendingPhotos()) this.#rememberPhoto(photo.id, new Blob([photo.bytes], { type: photo.type }));
     this.planner = new MenuDraft(this);
     this.repository.addEventListener('change', () => this.#view?.update?.());
-    addEventListener('hashchange', () => { if (readInvitation(location.hash) && !this.demo) { if (this.member) this.#forgetInvitationLink(); else this.#showJoin(); } this.render(); });
+    addEventListener('hashchange', () => {
+      const invitation = this.demo ? null : readInvitation(location.hash);
+      if (invitation && !this.member) { this.#showJoin(); return; }
+      this.#forgetInvitationLink();
+      this.render();
+      if (invitation) this.#receive(invitation);
+    });
     if (this.demo) { this.render(); return; }
 
     this.#readSharedLink();
     this.sync = new SyncClient(this.repository, this.api);
     this.sync.addEventListener('status', () => this.#onStatus());
     this.sync.addEventListener('news', ({ recipes }) => this.toast(recipes.length === 1 ? `${recipes[0].createdBy} a ajouté « ${recipes[0].data.title} ».` : `${recipes.length} nouvelles recettes ajoutées par les autres.`));
-    this.sync.addEventListener('conflict', ({ title }) => this.toast(`« ${title} » a aussi été modifiée par quelqu'un d'autre. Les deux versions sont gardées.`));
+    this.sync.addEventListener('conflict', ({ title }) => this.toast(`« ${title} » a été modifiée ailleurs entre-temps. Les deux versions sont gardées.`));
     let timer;
     this.repository.addEventListener('write', () => { clearTimeout(timer); timer = setTimeout(() => this.#synchronise(), SYNC_AFTER_CHANGE); });
     addEventListener('online', () => this.#synchronise());
@@ -78,16 +88,19 @@ export class App {
     this.member = (await store.getMeta('member')) ?? null;
     this.lastVisit = (await store.getMeta('lastVisit')) ?? new Date().toISOString();
     if (!this.member || !this.api.access) { this.#showJoin(); return; }
+    const invitation = readInvitation(location.hash);
     this.#forgetInvitationLink();
     await store.setMeta('lastVisit', new Date().toISOString());
+    await this.#prepareHousehold();
     this.render();
     this.#synchronise();
+    if (invitation) this.#receive(invitation);
   }
 
-  #synchronise() { return this.member && this.api.access ? this.sync.sync() : null; }
+  #synchronise() { return this.member && this.api.access && this.api.household ? this.sync.sync() : null; }
 
-  /** @param {{repo: string, token: string}} access */
-  async join(name, access) {
+  /** @param {{repo: string, token: string, household: object|null}} invitation */
+  async join(name, { household, ...access }) {
     const member = { name: String(name).trim().replace(/\s+/g, ' ').slice(0, 40) };
     if (!member.name) throw new Error('Indique ton prénom.');
     const { store } = this.repository;
@@ -98,6 +111,7 @@ export class App {
       await store.clear();
       await store.setMeta('access', kept);
       await store.setMeta('member', member);
+      if (household) { await store.setMeta('households', [household]); await store.setMeta('household', household); }
       location.replace('./');
       return;
     }
@@ -105,12 +119,69 @@ export class App {
     await store.setMeta('member', member);
     this.lastVisit = new Date().toISOString();
     this.#forgetInvitationLink();
+    await this.#prepareHousehold(household);
     this.render();
     await this.#synchronise();
+    if (household && household.id !== this.api.household.id) await this.useHousehold(household);
   }
 
-  invitation() { return writeInvitation(this.api.access); }
-  invitationLink() { return `${location.origin}${location.pathname}#${this.invitation()}`; }
+  // ---- Household ----
+  /** Everyone starts with a household of their own, so menus are private from the first one. */
+  async #prepareHousehold(invited) {
+    const { store } = this.repository;
+    this.households = (await store.getMeta('households')) ?? [];
+    if (this.api.household) return;
+    const household = invited ?? createHousehold(`Foyer de ${this.member.name}`);
+    // The first version showed menus to everyone: keep the ones made by this person, forget the others.
+    const mine = new Set(this.repository.all('plan').map((plan) => plan.id).filter((id) => fold(this.repository.record('plan', id).createdBy) === fold(this.member.name)));
+    await this.repository.resetHousehold((record) => mine.has(record.kind === 'plan' ? record.id : record.data.planId));
+    await this.#remember(household);
+    await this.api.setHousehold(household);
+  }
+
+  async #remember(household) {
+    this.households = [...this.households.filter(({ id }) => id !== household.id), household];
+    await this.repository.store.setMeta('households', this.households);
+  }
+
+  /** Opens another household. The menus of the previous one stay there, and can be opened again later. */
+  async useHousehold(household) {
+    if (household.id === this.api.household.id) return;
+    await this.sync.sync();
+    if (this.repository.dirtyRecords().some((record) => HOUSEHOLD_KINDS.includes(record.kind))) throw new Error('Des changements de ton foyer actuel attendent encore du réseau. Réessaie dans un instant.');
+    await this.sync.exclusive(async () => {
+      await this.#remember(household);
+      await this.repository.resetHousehold();
+      await this.api.setHousehold(household);
+    });
+    this.planner.set(null);
+    this.state.planId = null;
+    this.render();
+    await this.#synchronise();
+    this.toast(`Tu utilises maintenant « ${household.name} ».`);
+  }
+
+  createHousehold(name) { return this.useHousehold(createHousehold(name)); }
+
+  /** Joins the household of an invitation, from a link or from the settings. */
+  async joinHousehold({ repo, household }) {
+    if (repo !== this.api.access.repo) throw new Error("Cette invitation vient d'un autre groupe de recettes.");
+    if (!household) throw new Error("Cette invitation donne accès aux recettes, pas à un foyer. Demande « Copier l'invitation du foyer ».");
+    if (household.id === this.api.household.id) { this.toast('Tu fais déjà partie de ce foyer.'); return; }
+    if (await this.confirm(`Rejoindre « ${household.name} » ?`, `Tu verras ses menus et ses courses à la place de ceux de « ${this.api.household.name} », qui resteront disponibles dans les réglages.`, 'Rejoindre')) await this.useHousehold(household);
+  }
+
+  #receive(invitation) { if (invitation.household) this.joinHousehold(invitation).catch(this.fail); }
+
+  /** The name signs new recipes, and decides which ones can be corrected. */
+  async rename(name) {
+    const member = { name: String(name).trim().replace(/\s+/g, ' ').slice(0, 40) };
+    if (!member.name) throw new Error('Indique ton prénom.');
+    this.member = member;
+    await this.repository.store.setMeta('member', member);
+  }
+
+  invitationLink(household = null) { return `${location.origin}${location.pathname}#${writeInvitation({ ...this.api.access, household })}`; }
   /** The code must not stay visible in the address bar or in the history. */
   #forgetInvitationLink() { if (readInvitation(location.hash)) history.replaceState(null, '', '#recettes'); }
 
@@ -249,11 +320,11 @@ export class App {
     this.toastTimer = setTimeout(close, label ? 9000 : 5000);
   }
 
-  confirm(title, text, action) {
+  confirm(title, text, action, danger = false) {
     return new Promise((resolve) => {
       const dialog = h('dialog', { 'aria-labelledby': 'dialog-title', onclose: () => { resolve(dialog.returnValue === 'yes'); dialog.remove(); } },
         h('h2', { id: 'dialog-title' }, title), h('p', null, text),
-        h('div', { class: 'buttons' }, h('button', { type: 'button', class: 'button', onclick: () => dialog.close('no') }, 'Annuler'), h('button', { type: 'button', class: 'button danger', onclick: () => dialog.close('yes') }, action)));
+        h('div', { class: 'buttons' }, h('button', { type: 'button', class: 'button', onclick: () => dialog.close('no') }, 'Annuler'), h('button', { type: 'button', class: danger ? 'button danger' : 'button primary', onclick: () => dialog.close('yes') }, action)));
       document.body.append(dialog);
       dialog.showModal();
     });

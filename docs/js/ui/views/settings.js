@@ -3,6 +3,7 @@ import { AISLES } from '../../domain/catalog.js';
 import { Ingredient } from '../../domain/Ingredient.js';
 import { exportRecipes } from '../../domain/recipeFormat.js';
 import { localDate } from '../../domain/text.js';
+import { HOUSEHOLD_KINDS } from '../../domain/records.js';
 import { isRepo, readInvitation, writeInvitation } from '../../data/invitation.js';
 import { blobToDataUrl } from '../photos.js';
 
@@ -45,22 +46,51 @@ export function settingsView(app) {
 
   update();
   const authors = [...new Set(app.repository.recipes().map((recipe) => app.repository.record('recipe', recipe.id).createdBy).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'fr'));
+  const name = h('input', { id: 'member-name', type: 'text', maxlength: 40, autocomplete: 'given-name', value: app.member.name });
   const node = h('div', { class: 'settings' },
     !app.demo && [
       h('section', null, h('h2', null, 'Synchronisation'), status, h('button', { type: 'button', class: 'button', onclick: busy(() => app.sync.sync(), app.fail) }, 'Vérifier maintenant')),
-      h('section', null, h('h2', null, 'Inviter quelqu\'un'), h('p', null, "Ce lien donne accès à toutes les recettes, en lecture et en écriture. Envoie-le seulement à des personnes de confiance."),
-        h('button', { type: 'button', class: 'button', onclick: () => app.copy(`Rejoins nos recettes : ${app.invitationLink()}`, 'Invitation copiée.') }, "Copier l'invitation"),
+      householdSection(app),
+      h('section', null, h('h2', null, 'Inviter un autre foyer'), h('p', null, 'Pour partager les recettes, sans tes menus. Envoie ce lien seulement à des personnes de confiance.'),
+        h('button', { type: 'button', class: 'button', onclick: () => app.copy(`Rejoins nos recettes : ${app.invitationLink()}`, 'Invitation aux recettes copiée.') }, "Copier l'invitation aux recettes"),
         authors.length > 0 && h('p', { class: 'hint' }, `Recettes ajoutées par : ${authors.join(', ')}.`)),
       h('section', null, h('h2', null, 'Copie de sauvegarde'), h('p', null, "Un fichier avec toutes les recettes et leurs photos, que l'app peut relire depuis « Ajouter »."), h('button', { type: 'button', class: 'button', onclick: busy(download, app.fail) }, 'Télécharger une copie')),
     ],
-    app.demo && h('section', null, h('h2', null, 'Dans la vraie app'), h('p', null, "Cet écran montre aussi la synchronisation, le lien d'invitation et la copie de sauvegarde.")),
+    app.demo && h('section', null, h('h2', null, 'Dans la vraie app'), h('p', null, "Cet écran montre aussi la synchronisation, le foyer, les invitations et la copie de sauvegarde.")),
     h('section', null, h('details', { ontoggle: (event) => { if (event.target.open) drawAisles(); } }, h('summary', null, h('strong', null, 'Rayons des ingrédients')), h('p', { class: 'hint' }, "Le rayon choisi vaut pour tout le monde et range la liste de courses."), aisles)),
-    !app.demo && h('section', null, h('h2', null, `Ce téléphone (${app.member.name})`), h('button', { type: 'button', class: 'button danger', onclick: busy(async () => {
+    !app.demo && h('section', null, h('h2', null, 'Ce téléphone'), field('Ton prénom', name, 'Tu peux corriger les recettes ajoutées sous ce prénom.'),
+      h('button', { type: 'button', class: 'button', onclick: busy(async () => { await app.rename(name.value); app.toast('Prénom enregistré.'); }, app.fail) }, 'Enregistrer le prénom'), h('button', { type: 'button', class: 'button danger', onclick: busy(async () => {
       const pending = app.repository.dirtyRecords().length;
-      if (!await app.confirm('Se déconnecter ?', pending ? `${pending} changement(s) pas encore envoyés seront perdus.` : "Les recettes restent en ligne. Il faudra l'invitation pour revenir.", 'Se déconnecter')) return;
+      if (!await app.confirm('Se déconnecter ?', pending ? `${pending} changement(s) pas encore envoyés seront perdus.` : "Copie d'abord l'invitation de ton foyer : sans elle, personne ne peut retrouver ses menus. Les recettes restent en ligne.", 'Se déconnecter', true)) return;
       await app.leave();
     }, app.fail) }, 'Se déconnecter')));
   return { title: 'Réglages', tab: 'reglages', node, update };
+}
+
+/** Menus, shopping lists and history belong to a household; nobody else can read them. */
+function householdSection(app) {
+  const { household } = app.api;
+  const code = h('input', { id: 'household-code', type: 'text', autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false', placeholder: 'Lien ou code reçu' });
+  const name = h('input', { id: 'household-name', type: 'text', maxlength: 40, autocomplete: 'off', placeholder: 'Coloc rue Haute' });
+  const people = new Set([app.member.name]);
+  for (const kind of HOUSEHOLD_KINDS) for (const entity of app.repository.all(kind)) people.add(app.repository.record(kind, entity.id).updatedBy);
+  people.delete('');
+  const join = () => {
+    const invitation = readInvitation(code.value);
+    if (!invitation) throw new Error("Colle l'invitation complète reçue de ton foyer.");
+    return app.joinHousehold(invitation);
+  };
+  return h('section', null, h('h2', null, household.name),
+    h('p', null, 'Les menus, les courses et l\'historique sont chiffrés : seules les personnes de ton foyer peuvent les lire.'),
+    people.size > 1 && h('p', { class: 'hint' }, `Dans ce foyer : ${[...people].join(', ')}.`),
+    h('button', { type: 'button', class: 'button primary', onclick: () => app.copy(`Rejoins notre foyer dans Nos recettes : ${app.invitationLink(household)}`, 'Invitation du foyer copiée.') }, "Copier l'invitation du foyer"),
+    h('p', { class: 'hint' }, "Garde aussi ce lien pour toi : il permet de retrouver tes menus sur un nouveau téléphone."),
+    app.households.length > 1 && field('Foyer utilisé', h('select', { id: 'household', onchange: async (event) => {
+      try { await app.useHousehold(app.households.find(({ id }) => id === event.target.value)); } catch (error) { app.fail(error); app.render(); }
+    } }, app.households.map((entry) => h('option', { value: entry.id, selected: entry.id === household.id }, entry.name)))),
+    h('details', null, h('summary', null, h('strong', null, 'Rejoindre ou créer un foyer')), h('div', { class: 'form' },
+      field("Invitation d'un foyer", code), h('button', { type: 'button', class: 'button', onclick: busy(join, app.fail) }, 'Rejoindre ce foyer'),
+      field("Nom d'un nouveau foyer", name), h('button', { type: 'button', class: 'button', onclick: busy(async () => { if (!name.value.trim()) throw new Error('Donne un nom au foyer.'); await app.createHousehold(name.value); }, app.fail) }, 'Créer ce foyer'))));
 }
 
 const isIphone = () => /iPhone|iPad|iPod/.test(navigator.userAgent);
@@ -74,7 +104,7 @@ export function joinView(app, message, invitation) {
   const token = h('input', { id: 'token', type: 'password', autocomplete: 'off', placeholder: 'github_pat_…' });
   const error = h('p', { class: 'errors', role: 'alert' }, message ?? '');
   const owner = h('details', { class: 'owner' }, h('summary', null, "Je crée l'espace partagé"), h('div', { class: 'form' },
-    field('Dépôt privé des recettes', repo), field('Jeton GitHub', token, "Limité à ce dépôt, avec le droit « Contents : Read and write ».")));
+    field('Dépôt privé des recettes', repo), field('Jeton GitHub', token, "Limité à ce dépôt, avec le droit « Contents : Read and write ».")));
   const button = h('button', { class: 'button primary wide' }, 'Rejoindre');
 
   const access = () => {
@@ -82,7 +112,7 @@ export function joinView(app, message, invitation) {
       const address = repo.value.trim().replace(/^https:\/\/github\.com\//, '').replace(/(\.git)?\/?$/, '');
       if (!isRepo(address)) throw new Error('Écris le dépôt sous la forme compte/nom-du-depot.');
       if (!token.value.trim()) throw new Error('Colle le jeton GitHub.');
-      return { repo: address, token: token.value.trim() };
+      return { repo: address, token: token.value.trim(), household: null };
     }
     const found = readInvitation(code.value);
     if (!found) throw new Error("Colle l'invitation complète : le lien ou le code qui commence par NR1.");
@@ -92,8 +122,9 @@ export function joinView(app, message, invitation) {
   // On iPhone the installed app does not share its memory with Safari: the code has to be pasted there.
   const install = invitation && isIphone() && !isInstalled() && h('div', { class: 'notice' }, h('p', null, h('strong', null, "Pour installer l'app sur ton iPhone :")),
     h('ol', { class: 'howto' }, h('li', null, h('button', { type: 'button', class: 'button', onclick: () => app.copy(writeInvitation(invitation), 'Code copié.') }, 'Copier le code')),
-      h('li', null, 'Touche Partager, puis « Sur l\'écran d\'accueil ».'), h('li', null, "Ouvre l'app depuis sa nouvelle icône et colle le code.")),
-    h('p', null, 'Ou continue simplement dans Safari :'));
+      h('li', null, 'Touche Partager, puis « Sur l\'écran d\'accueil ».'), h('li', null, "Ouvre l'app depuis sa nouvelle icône et colle le code.")),
+    invitation.household && h('p', null, "Tu as déjà l'app ? Copie le code, puis colle-le dans Réglages, « Rejoindre ou créer un foyer »."),
+    h('p', null, 'Ou continue simplement dans le navigateur :'));
 
   return h('form', { class: 'join form', onsubmit: async (event) => {
     event.preventDefault();
@@ -101,5 +132,6 @@ export function joinView(app, message, invitation) {
     error.textContent = '';
     try { await app.join(name.value, access()); } catch (problem) { error.textContent = problem.message; } finally { button.disabled = false; }
   } }, h('h1', null, 'Nos recettes'), h('p', null, 'Les recettes de la bande, le menu de la semaine et les courses, au même endroit.'),
+  invitation?.household && h('p', null, 'Tu rejoins aussi le foyer ', h('strong', null, invitation.household.name), '.'),
   install, field('Ton prénom', name), field('Invitation', code), owner, error, button);
 }

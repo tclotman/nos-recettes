@@ -10,6 +10,7 @@ import { shrinkPhoto } from '../photos.js';
 export function recipeFormView(app, id) {
   const existing = id ? app.repository.get('recipe', id) : null;
   if (id && !existing) return { title: 'Modifier', back: '#recettes', node: h('div', { class: 'empty' }, h('h2', null, "Cette recette n'existe plus")) };
+  if (id && !app.repository.isMine(id)) return { title: 'Modifier', back: `#recette-${id}`, node: h('div', { class: 'empty' }, h('h2', null, 'Seule la personne qui a ajouté cette recette peut la corriger'), h('p', null, 'Tu peux en créer ta version depuis la fiche.')) };
   const key = `form:${id ?? 'new'}`;
   const imported = id ? null : app.takeDraft();
   const saved = imported ? null : app.preferences.get(key);
@@ -27,7 +28,7 @@ export function recipeFormView(app, id) {
   const bind = (name) => ({ value: values[name], oninput: (event) => { values[name] = event.target.value; keep(); refresh(); } });
 
   let photo = imported?.photo ?? null; // Blob
-  let photoId = existing?.photoId ?? null;
+  let photoId = start.photoId;
   const preview = h('div', { class: 'parsed', 'aria-live': 'polite' });
   const warning = h('p', { class: 'warning', hidden: true });
   const errors = h('div', { class: 'errors', role: 'alert' });
@@ -111,7 +112,7 @@ export function recipeFormView(app, id) {
       field('Préparation (min)', h('input', { id: 'prep', type: 'number', inputmode: 'numeric', min: 0, ...bind('prepMinutes') })),
       field('Cuisson (min)', h('input', { id: 'cook', type: 'number', inputmode: 'numeric', min: 0, ...bind('cookMinutes') })),
       field('Repos (min)', h('input', { id: 'rest', type: 'number', inputmode: 'numeric', min: 0, ...bind('restMinutes') }))),
-    field('Ingrédients', h('textarea', { id: 'ingredients', rows: 8, placeholder: "800 g de potiron (en cubes)\n2 càs d'huile d'olive\n1 oignon\nsel", ...bind('ingredients') }), 'Un par ligne, avec la quantité en premier. Une ligne comme « Sauce : » commence une partie.'),
+    field('Ingrédients', h('textarea', { id: 'ingredients', rows: 8, placeholder: "800 g de potiron (en cubes)\n2 càs d'huile d'olive\n1 oignon\nsel", ...bind('ingredients') }), 'Un par ligne, avec la quantité en premier. Une ligne comme « Sauce : » commence une partie.'),
     preview,
     field('Préparation', h('textarea', { id: 'steps', rows: 8, ...bind('steps') }), 'Une étape par ligne.'),
     field('Astuces', h('textarea', { id: 'tips', rows: 3, ...bind('tips') }), 'Une par ligne, facultatif.'),

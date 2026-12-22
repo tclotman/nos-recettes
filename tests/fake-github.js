@@ -56,7 +56,7 @@ export class FakeGitHub {
     if ((match = /^\/git\/commits\/([0-9a-f]+)$/.exec(path))) return reply(200, { tree: { sha: this.commits.get(match[1]).tree } });
     if (path === '/git/trees') {
       const files = new Map(this.trees.get(data.base_tree));
-      for (const entry of data.tree) files.set(entry.path, this.#blob(Buffer.from(entry.content)));
+      for (const entry of data.tree) { if (entry.sha === null) files.delete(entry.path); else files.set(entry.path, this.#blob(Buffer.from(entry.content))); }
       const id = sha('tree', JSON.stringify([...files])); this.trees.set(id, files);
       return reply(201, { sha: id });
     }

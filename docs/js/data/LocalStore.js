@@ -31,6 +31,7 @@ export class LocalStore {
 
   allRecords() { return promisify(this.db.transaction('records').objectStore('records').getAll()); }
   putRecords(records) { return this.#write('records', (store) => records.forEach((record) => store.put(record))); }
+  removeRecords(records) { return this.#write('records', (store) => records.forEach(({ kind, id }) => store.delete([kind, id]))); }
   pendingPhotos() { return promisify(this.db.transaction('photos').objectStore('photos').getAll()); }
   // Stored as bytes: some iPhone versions lose Blobs kept in this database.
   async putPhoto(id, blob) { const bytes = await blob.arrayBuffer(); return this.#write('photos', (store) => store.put({ id, type: blob.type, bytes })); }
@@ -48,6 +49,7 @@ export class MemoryStore {
 
   async allRecords() { return [...this.records.values()].map((record) => structuredClone(record)); }
   async putRecords(records) { for (const record of records) this.records.set(`${record.kind}/${record.id}`, structuredClone(record)); }
+  async removeRecords(records) { for (const { kind, id } of records) this.records.delete(`${kind}/${id}`); }
   async pendingPhotos() { return [...this.photos.values()]; }
   async putPhoto(id, blob) { this.photos.set(id, { id, type: blob.type, bytes: await blob.arrayBuffer() }); }
   async removePhoto(id) { this.photos.delete(id); }

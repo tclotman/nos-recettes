@@ -7,7 +7,7 @@ Tout est hébergé gratuitement par GitHub, dans deux dépôts :
 | Dépôt | Visibilité | Contenu |
 |---|---|---|
 | `nos-recettes` | public | L'app (ce dossier), servie par GitHub Pages |
-| `nos-recettes-donnees` | **privé** | Les recettes, photos, menus et courses |
+| `nos-recettes-donnees` | **privé** | Les recettes et photos, et les menus et courses de chaque foyer (chiffrés) |
 
 ## Mettre en ligne (une seule fois)
 
@@ -36,11 +36,29 @@ git push -u origin main
 
 **5. Ouvrir l'app**, toucher « Je crée l'espace partagé », et entrer le dépôt (`TON-COMPTE/nos-recettes-donnees`) et le jeton.
 
-**6. Inviter les autres** : Réglages, « Copier l'invitation ». Personne d'autre n'a besoin d'un compte GitHub.
+**6. Inviter les autres**, depuis Réglages. Personne d'autre n'a besoin d'un compte GitHub.
+- **« Copier l'invitation du foyer »** : pour les personnes avec qui tu habites. Elles partagent les recettes, les menus et les courses.
+- **« Copier l'invitation aux recettes »** : pour les autres. Elles partagent les recettes et reçoivent leur propre foyer.
+
+## Les foyers
+
+Chaque personne commence avec son propre foyer. Les menus, les courses et l'historique (« Je l'ai cuisinée ») sont chiffrés sur le téléphone avec la clé du foyer, avant d'être envoyés. Les autres membres, et même le propriétaire du dépôt, voient seulement qu'un fichier existe et quand il change.
+
+La clé se trouve uniquement dans les téléphones du foyer et dans son invitation. **Garde cette invitation en lieu sûr** : si tous les téléphones du foyer sont perdus, elle est le seul moyen de retrouver les menus.
+
+Une personne qui quitte le foyer connaît encore sa clé. Pour l'exclure, crée un nouveau foyer et invite les autres.
+
+## Ce que chacun peut faire
+
+- Ajouter des recettes : tout le monde.
+- Corriger une recette : seulement sous le prénom qui l'a ajoutée. Les autres peuvent « Créer ma version ».
+- Supprimer une recette : personne, depuis l'app.
+
+Ces règles sont celles de l'app. Le propriétaire du dépôt, ou une personne à l'aise avec GitHub qui a l'invitation, pourrait encore modifier les fichiers directement. L'historique permet alors de revenir en arrière.
 
 ## Ce que donne une invitation
 
-L'invitation contient le jeton. Toute personne qui l'a peut lire, modifier et effacer le contenu de `nos-recettes-donnees`, mais ne peut toucher à aucun autre dépôt. Envoie-la seulement à des personnes de confiance et ne la publie jamais.
+L'invitation contient le jeton. Toute personne qui l'a a techniquement accès à tout le dépôt `nos-recettes-donnees`, mais à aucun autre. Les menus chiffrés des autres foyers y restent illisibles. Envoie-la seulement à des personnes de confiance et ne la publie jamais.
 
 Pour retirer quelqu'un : supprime le jeton sur GitHub, crée-en un nouveau et renvoie une invitation aux autres. Leurs téléphones gardent leurs recettes et leurs changements en attente.
 
@@ -64,16 +82,18 @@ docs/js/domain/     Règles du métier, sans interface ni réseau
   Ingredient.js       Ingrédient unique, avec son rayon
   catalog.js          Ingrédients connus : « épinards frais » et « épinard » sont le même achat
   MealPlan.js         Menu enregistré
+  CookedMeal.js       Recette cuisinée hors menu
   MealPlanner.js      Tirage au hasard sous contraintes
   ShoppingList.js     Addition des ingrédients d'un menu, par rayon
   recipeFormat.js     Format d'échange et instructions pour l'IA
 docs/js/data/       Copie locale sur le téléphone et synchronisation
   GitHubStore.js      Seul fichier qui parle à GitHub
+  household.js        Foyers et chiffrement (AES-GCM, 256 bits)
 docs/js/ui/         Écrans
 tests/              Tests automatiques, avec une imitation de GitHub
 ```
 
-**Synchronisation.** Chaque téléphone garde une copie complète. Il vérifie les nouveautés à l'ouverture puis chaque minute, et envoie ses changements quelques secondes après les avoir faits. Git refuse un commit qui n'est pas basé sur le dernier : deux téléphones ne peuvent donc pas s'écraser. Si deux personnes modifient la même recette, les deux versions sont gardées. Pour les menus et les courses cochées, la dernière action l'emporte.
+**Synchronisation.** Chaque téléphone garde une copie complète. Il vérifie les nouveautés à l'ouverture puis chaque minute, et envoie ses changements quelques secondes après les avoir faits. Git refuse un commit qui n'est pas basé sur le dernier : deux téléphones ne peuvent donc pas s'écraser. Si une recette est corrigée sur deux appareils en même temps, les deux versions sont gardées. Pour les menus et les courses cochées, la dernière action l'emporte.
 
 **Ajouter une caractéristique** (par exemple « sans gluten » comme vrai critère) : l'ajouter dans `Recipe.js` (constructeur et `matches`), dans le formulaire et dans les filtres. Les données existantes restent valables. Les étiquettes libres suffisent souvent.
 
@@ -83,7 +103,7 @@ tests/              Tests automatiques, avec une imitation de GitHub
 
 ```sh
 npm test          # facultatif
-npm run stamp     # obligatoire : prévient les téléphones qu'une nouvelle version existe
+npm run stamp     # obligatoire après une modification : prévient les téléphones qu'une nouvelle version existe
 git add . && git commit -m "..." && git push
 ```
 
