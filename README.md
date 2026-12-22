@@ -46,7 +46,7 @@ Chaque personne commence avec son propre foyer. Les menus, les courses et l'hist
 
 La clé se trouve uniquement dans les téléphones du foyer et dans son invitation. **Garde cette invitation en lieu sûr** : si tous les téléphones du foyer sont perdus, elle est le seul moyen de retrouver les menus.
 
-Une personne qui quitte le foyer connaît encore sa clé. Pour l'exclure, crée un nouveau foyer et invite les autres.
+La personne qui a créé le foyer le gère : elle peut le renommer et en retirer quelqu'un (Réglages). Le foyer reçoit alors une nouvelle clé, transmise automatiquement aux téléphones qui restent (`relay.js`). La personne retirée garde les recettes, mais ne peut plus lire la suite des menus. Ce qu'elle a déjà pu lire ne peut pas être repris. Les anciennes invitations du foyer ne marchent plus : copie la nouvelle.
 
 ## Ce que chacun peut faire
 
@@ -89,6 +89,7 @@ docs/js/domain/     Règles du métier, sans interface ni réseau
 docs/js/data/       Copie locale sur le téléphone et synchronisation
   GitHubStore.js      Seul fichier qui parle à GitHub
   household.js        Foyers et chiffrement (AES-GCM, 256 bits)
+  relay.js            Changement de clé quand quelqu'un est retiré
 docs/js/ui/         Écrans
 tests/              Tests automatiques, avec une imitation de GitHub
 ```

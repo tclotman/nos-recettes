@@ -1,5 +1,7 @@
 import { HOUSEHOLD_KINDS, KIND_ORDER, toEntity } from '../domain/records.js';
 import { CookedMeal } from '../domain/CookedMeal.js';
+import { MealPlan } from '../domain/MealPlan.js';
+import { House } from '../domain/Household.js';
 import { Ingredient } from '../domain/Ingredient.js';
 import { ShoppingItem } from '../domain/ShoppingItem.js';
 import { ShoppingList } from '../domain/ShoppingList.js';
@@ -20,7 +22,7 @@ export class Repository extends EventTarget {
   }
 
   async load() {
-    for (const record of await this.store.allRecords()) this.#index(record);
+    for (const record of await this.store.allRecords()) if (record.kind in this.#records) this.#index(record);
     this.#changed();
   }
 
@@ -121,9 +123,34 @@ export class Repository extends EventTarget {
     await this.remove('plan', plan.id);
   }
 
+  /** Empties the shopping list in one go. The menu itself stays, with its place in the history. */
+  async clearShopping(plan) {
+    await this.save('plan', new MealPlan({ ...plan, listCleared: true }));
+    const ids = this.all('item').filter((item) => item.planId === plan.id).map((item) => item.id);
+    if (ids.length) await this.remove('item', ...ids);
+  }
+
+  restoreShopping(plan) { return this.save('plan', new MealPlan({ ...plan, listCleared: false })); }
+
   toggleItem(line, planId) {
     return this.save('item', new ShoppingItem({ id: line.id, planId, label: line.manual ? line.label : null, checked: !line.checked }));
   }
+
+  // ---- Household ----
+  house() { return this.get('house', House.ID) ?? null; }
+
+  /** People of the household, with the devices of each. */
+  residents() {
+    const people = new Map();
+    for (const { id, name } of this.all('resident')) {
+      const key = fold(name);
+      if (!people.has(key)) people.set(key, { name, devices: [] });
+      people.get(key).devices.push(id);
+    }
+    return [...people.values()].sort((a, b) => a.name.localeCompare(b.name, 'fr'));
+  }
+
+  isManager() { const house = this.house(); return Boolean(house) && fold(house.manager) === fold(this.memberName()); }
 
   /** Marks a recipe as cooked on a day, or takes it back. */
   toggleCooked(recipeId, date) {
@@ -137,7 +164,7 @@ export class Repository extends EventTarget {
    */
   async resetHousehold(keep = () => false) {
     const records = HOUSEHOLD_KINDS.flatMap((kind) => [...this.#records[kind].values()]);
-    const kept = records.filter((record) => !record.deleted && keep(record)).map((record) => ({ ...record, rev: 0, baseRev: 0, dirty: true, error: null }));
+    const kept = records.filter(keep).map((record) => ({ ...record, rev: 0, baseRev: 0, dirty: true, error: null }));
     await this.store.removeRecords(records);
     for (const kind of HOUSEHOLD_KINDS) { this.#records[kind].clear(); this.#entities[kind].clear(); }
     if (kept.length) await this.store.putRecords(kept);
@@ -155,7 +182,8 @@ export class Repository extends EventTarget {
   }
 
   /** Stores records coming from the server, without triggering a new upload. */
-  async apply(records) {
+  async apply(received) {
+    const records = received.filter((record) => record.kind in this.#records); // a newer version may know more kinds
     if (!records.length) return;
     await this.store.putRecords(records);
     records.forEach((record) => this.#index(record));

@@ -1,10 +1,12 @@
 import { GitHubStore } from './data/GitHubStore.js';
 import { createHousehold } from './data/household.js';
+import { createDevice } from './data/relay.js';
 import { readInvitation, writeInvitation } from './data/invitation.js';
 import { LocalStore, MemoryStore } from './data/LocalStore.js';
 import { Repository } from './data/Repository.js';
 import { SyncClient } from './data/SyncClient.js';
-import { HOUSEHOLD_KINDS } from './domain/records.js';
+import { House, Resident } from './domain/Household.js';
+import { MENU_KINDS } from './domain/records.js';
 import { fold } from './domain/text.js';
 import { h, icon } from './ui/dom.js';
 import { plate } from './ui/plate.js';
@@ -73,7 +75,8 @@ export class App {
 
     this.#readSharedLink();
     this.sync = new SyncClient(this.repository, this.api);
-    this.sync.addEventListener('status', () => this.#onStatus());
+    this.sync.relocate = (next) => this.#relocate(next);
+    this.sync.addEventListener('status', () => { this.#onStatus(); if (this.sync.status === 'synced') this.sync.exclusive(() => this.#introduce()).catch(this.fail); });
     this.sync.addEventListener('news', ({ recipes }) => this.toast(recipes.length === 1 ? `${recipes[0].createdBy} a ajouté « ${recipes[0].data.title} ».` : `${recipes.length} nouvelles recettes ajoutées par les autres.`));
     this.sync.addEventListener('conflict', ({ title }) => this.toast(`« ${title} » a été modifiée ailleurs entre-temps. Les deux versions sont gardées.`));
     let timer;
@@ -130,17 +133,18 @@ export class App {
   async #prepareHousehold(invited) {
     const { store } = this.repository;
     this.households = (await store.getMeta('households')) ?? [];
+    if (!this.api.device) { this.api.device = await createDevice(); await store.setMeta('device', this.api.device); }
     if (this.api.household) return;
     const household = invited ?? createHousehold(`Foyer de ${this.member.name}`);
     // The first version showed menus to everyone: keep the ones made by this person, forget the others.
     const mine = new Set(this.repository.all('plan').map((plan) => plan.id).filter((id) => fold(this.repository.record('plan', id).createdBy) === fold(this.member.name)));
-    await this.repository.resetHousehold((record) => mine.has(record.kind === 'plan' ? record.id : record.data.planId));
+    await this.repository.resetHousehold((record) => !record.deleted && mine.has(record.kind === 'plan' ? record.id : record.data.planId));
     await this.#remember(household);
     await this.api.setHousehold(household);
   }
 
-  async #remember(household) {
-    this.households = [...this.households.filter(({ id }) => id !== household.id), household];
+  async #remember(household, replacedId = household.id) {
+    this.households = [...this.households.filter(({ id }) => id !== household.id && id !== replacedId), household];
     await this.repository.store.setMeta('households', this.households);
   }
 
@@ -148,7 +152,7 @@ export class App {
   async useHousehold(household) {
     if (household.id === this.api.household.id) return;
     await this.sync.sync();
-    if (this.repository.dirtyRecords().some((record) => HOUSEHOLD_KINDS.includes(record.kind))) throw new Error('Des changements de ton foyer actuel attendent encore du réseau. Réessaie dans un instant.');
+    if (this.repository.dirtyRecords().some((record) => MENU_KINDS.includes(record.kind))) throw new Error('Des changements de ton foyer actuel attendent encore du réseau. Réessaie dans un instant.');
     await this.sync.exclusive(async () => {
       await this.#remember(household);
       await this.repository.resetHousehold();
@@ -161,7 +165,69 @@ export class App {
     this.toast(`Tu utilises maintenant « ${household.name} ».`);
   }
 
-  createHousehold(name) { return this.useHousehold(createHousehold(name)); }
+  async createHousehold(name) {
+    const household = createHousehold(name);
+    await this.useHousehold(household);
+    await this.manageHousehold(household.name);
+  }
+
+  /** Makes this person the manager of the household, or changes its name. */
+  async manageHousehold(name = this.api.household.name) {
+    const house = new House({ manager: this.member.name, name });
+    await this.repository.save('house', house);
+    await this.#rename(house.name);
+  }
+
+  async #rename(name) {
+    if (name === this.api.household.name) return;
+    const household = { ...this.api.household, name };
+    await this.api.renameHousehold(name);
+    this.households = this.households.map((entry) => (entry.id === household.id ? household : entry));
+    await this.repository.store.setMeta('households', this.households);
+  }
+
+  /** Signs this phone in the list of the household, and takes over a name changed by someone else. */
+  async #introduce() {
+    const { device, household } = this.api;
+    const house = this.repository.house();
+    if (house) await this.#rename(house.name);
+    else if (fold(household.name) === fold(`Foyer de ${this.member.name}`)) await this.repository.save('house', new House({ manager: this.member.name, name: household.name }));
+    if (this.repository.get('resident', device.id)?.name !== this.member.name) await this.repository.save('resident', new Resident({ id: device.id, name: this.member.name, publicKey: device.publicKey }));
+  }
+
+  /** Removes a person: the household gets a new key, passed on to everyone else. */
+  async removeResident(person) {
+    if (!this.repository.isManager()) throw new Error('Seule la personne qui gère le foyer peut retirer quelqu\'un.');
+    await this.sync.sync();
+    if (this.sync.status !== 'synced') throw new Error('Il faut du réseau pour retirer quelqu\'un. Réessaie dans un instant.');
+    await this.sync.exclusive(async () => {
+      const old = this.api.household;
+      await this.#open(await this.api.replaceHousehold(person.devices), old.id);
+    });
+    this.render();
+    await this.#synchronise();
+  }
+
+  /** Same menus under a new key: only what was not sent yet has to be kept. */
+  async #open(next, replacedId) {
+    await this.#remember(next, replacedId);
+    await this.repository.resetHousehold((record) => record.dirty && MENU_KINDS.includes(record.kind));
+    await this.api.setHousehold(next);
+  }
+
+  /** Called during a synchronisation, when the household in use was moved by its manager. */
+  async #relocate(next) {
+    const old = this.api.household;
+    if (next) { await this.#open(next, old.id); return; }
+    const other = this.households.filter(({ id }) => id !== old.id).at(-1) ?? createHousehold(`Foyer de ${this.member.name}`);
+    await this.#remember(other, old.id);
+    await this.repository.resetHousehold();
+    await this.api.setHousehold(other);
+    this.planner.set(null);
+    this.state.planId = null;
+    this.render();
+    this.toast(`Tu n'as plus accès à « ${old.name} ». Tu utilises maintenant « ${other.name} ».`);
+  }
 
   /** Joins the household of an invitation, from a link or from the settings. */
   async joinHousehold({ repo, household }) {
@@ -177,8 +243,11 @@ export class App {
   async rename(name) {
     const member = { name: String(name).trim().replace(/\s+/g, ' ').slice(0, 40) };
     if (!member.name) throw new Error('Indique ton prénom.');
+    const manager = this.repository.isManager();
     this.member = member;
     await this.repository.store.setMeta('member', member);
+    if (manager) await this.manageHousehold();
+    await this.sync.exclusive(() => this.#introduce());
   }
 
   invitationLink(household = null) { return `${location.origin}${location.pathname}#${writeInvitation({ ...this.api.access, household })}`; }
@@ -252,6 +321,15 @@ export class App {
     this.tabs.replaceChildren(...Object.entries(TABS).map(([key, [label, name]]) => h('a', { href: `#${key}`, 'aria-current': key === tab ? 'page' : null }, icon(name), label)));
     this.main.replaceChildren(node);
     scrollTo(0, 0);
+  }
+
+  /** Asks first, then deletes a menu with its shopping list. Returns whether it was deleted. */
+  async deletePlan(plan) {
+    if (!await this.confirm(`Supprimer « ${plan.name} » ?`, 'Le menu et sa liste de courses disparaîtront pour tout ton foyer. Ses recettes ne compteront plus dans les 3 dernières semaines.', 'Supprimer', true)) return false;
+    await this.repository.removePlan(plan);
+    if (this.state.planId === plan.id) this.state.planId = null;
+    this.toast('Menu supprimé.');
+    return true;
   }
 
   // ---- Pictures ----

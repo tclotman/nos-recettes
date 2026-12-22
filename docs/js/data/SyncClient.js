@@ -1,5 +1,6 @@
 import { MAX_CHANGES } from '../domain/records.js';
 import { Recipe } from '../domain/Recipe.js';
+import { HouseholdMoved } from './relay.js';
 
 const clean = (record, version = 0) => ({ ...record, baseRev: record.rev, version, dirty: false, error: null });
 const sameData = (a, b) => JSON.stringify(sorted(a)) === JSON.stringify(sorted(b));
@@ -17,8 +18,11 @@ export class SyncClient extends EventTarget {
   status = 'idle'; // idle | syncing | synced | offline | signed-out | error
   message = '';
   lastSync = null;
+  /** Set by the app: opens the household given, or another one when null. */
+  relocate = async () => { throw new Error('No household to move to'); };
   #running = null;
   #again = false;
+  #reserved = null;
 
   constructor(repository, api) {
     super();
@@ -29,6 +33,7 @@ export class SyncClient extends EventTarget {
 
   /** Runs one synchronisation at a time; a call made meanwhile triggers a second pass. */
   sync() {
+    if (this.#reserved) return this.#reserved.then(() => this.sync());
     if (this.#running) { this.#again = true; return this.#running; }
     this.#running = (async () => {
       do { this.#again = false; await this.#attempt(); } while (this.#again && this.status === 'synced');
@@ -38,9 +43,11 @@ export class SyncClient extends EventTarget {
 
   /** Runs an action while no synchronisation is under way. */
   async exclusive(action) {
-    while (this.#running) await this.#running;
-    this.#running = action().finally(() => { this.#running = null; });
-    return this.#running;
+    while (this.#running || this.#reserved) await (this.#running ?? this.#reserved);
+    const result = action();
+    this.#reserved = result.catch(() => {}).then(() => { this.#reserved = null; });
+    await this.#reserved;
+    return result;
   }
 
   #setStatus(status, message = '') {
@@ -76,6 +83,15 @@ export class SyncClient extends EventTarget {
   }
 
   async #exchange() {
+    for (let moves = 0; ; moves += 1) {
+      try { await this.#exchangeOnce(); return; } catch (error) {
+        if (!(error instanceof HouseholdMoved) || moves >= 20) throw error;
+        await this.relocate(error.next);
+      }
+    }
+  }
+
+  async #exchangeOnce() {
     let since = (await this.store.getMeta('cursor')) ?? null;
     const firstSync = this.repository.recipes().length === 0;
     const news = [];

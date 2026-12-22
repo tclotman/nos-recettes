@@ -110,13 +110,13 @@ export function menuView(app) {
 
   function drawHistory() {
     const plans = app.repository.plans().slice(0, 12);
-    history.replaceChildren(...(plans.length ? [h('h2', null, app.demo ? 'Menus enregistrés' : `Menus de « ${app.api.household.name} »`), ...plans.map((plan) => h('details', { class: 'plan' },
-      h('summary', null, h('strong', null, plan.name), h('small', null, `${plan.meals.length} repas${app.repository.record('plan', plan.id).createdBy ? `, par ${app.repository.record('plan', plan.id).createdBy}` : ''}`)),
+    history.replaceChildren(...(plans.length ? [h('h2', null, app.demo ? 'Menus enregistrés' : `Menus de « ${app.api.household.name} »`), ...plans.map((plan) => h('div', { class: 'plan' }, h('details', null,
+      h('summary', null, h('span', { class: 'row-text' }, h('strong', null, plan.name), h('small', null, `${plan.meals.length} repas${app.repository.record('plan', plan.id).createdBy ? `, par ${app.repository.record('plan', plan.id).createdBy}` : ''}`))),
       h('ul', null, plan.meals.map((meal) => { const recipe = app.repository.get('recipe', meal.recipeId); return h('li', null, recipe ? h('a', { href: `#recette-${recipe.id}` }, recipe.title) : 'Recette supprimée', h('small', null, ` ${meal.servings} pers.`)); })),
       h('div', { class: 'buttons' },
         h('button', { type: 'button', class: 'button', onclick: () => { app.state.planId = plan.id; app.navigate('#courses'); } }, 'Courses'),
-        h('button', { type: 'button', class: 'button', onclick: () => { planner.edit(plan); update(); result.scrollIntoView({ block: 'start' }); } }, 'Modifier'),
-        h('button', { type: 'button', class: 'button danger', onclick: busy(async () => { if (await app.confirm(`Supprimer « ${plan.name} » ?`, 'Le menu et sa liste de courses disparaîtront pour tout ton foyer.', 'Supprimer', true)) await app.repository.removePlan(plan); }, app.fail) }, 'Supprimer'))))] : []));
+        h('button', { type: 'button', class: 'button', onclick: () => { planner.edit(plan); update(); result.scrollIntoView({ block: 'start' }); } }, 'Modifier'))),
+    h('button', { type: 'button', class: 'round', 'aria-label': `Supprimer ${plan.name}`, onclick: busy(async () => { if (await app.deletePlan(plan)) drawHistory(); }, app.fail) }, icon('trash'))))] : []));
   }
 
   function update() {

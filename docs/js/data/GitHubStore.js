@@ -1,8 +1,9 @@
 import { KIND_ORDER, toEntity } from '../domain/records.js';
 import { fold } from '../domain/text.js';
 import { ApiError } from './ApiError.js';
-import { seal, unseal } from './household.js';
-import { isDataPath, isOldMenuPath, isPrivateKind, isPrivatePath, pathOf, photoPath, readFile, writeFile } from './layout.js';
+import { createHousehold, seal, unseal } from './household.js';
+import { HouseholdMoved, readRelay, writeRelay } from './relay.js';
+import { isDataPath, isOldMenuPath, isPrivateKind, isPrivatePath, labelOf, pathOf, photoPath, readFile, relayPath, writeFile } from './layout.js';
 
 const API = 'https://api.github.com';
 const ID = /^[a-z0-9][a-z0-9:-]{0,160}$/;
@@ -31,7 +32,7 @@ function check({ kind, id, data, deleted }) {
   return { data: JSON.parse(JSON.stringify(entity)), references: kind === 'recipe' ? entity.ingredients.map((line) => line.ingredientId) : [] };
 }
 
-const EMPTY = { layout: 2, commit: null, parent: null, files: {}, oldMenus: [] };
+const EMPTY = { layout: 3, commit: null, parent: null, files: {}, oldMenus: [] };
 
 /**
  * Uses a private GitHub repository as the shared database.
@@ -50,15 +51,21 @@ export class GitHubStore {
 
   get access() { return this.#access; }
   get household() { return this.#household; }
+  device = null; // identity of this phone inside households, see relay.js
 
   /** Restores what this phone already knows. */
   async attach(store) {
     this.store = store;
     this.#access = (await store.getMeta('access')) ?? null;
     this.#household = (await store.getMeta('household')) ?? null;
+    this.device = (await store.getMeta('device')) ?? null;
     const snapshot = await store.getMeta('snapshot');
-    // A snapshot made by the first version is read again, to find the menus it left in the open.
-    if (snapshot) this.#snapshot = snapshot.layout === EMPTY.layout ? snapshot : { ...EMPTY, files: snapshot.files };
+    if (snapshot?.layout === EMPTY.layout) this.#snapshot = snapshot;
+    else if (snapshot) {
+      // Made by an earlier version, which did not know every kind of file: compare everything once more.
+      this.#snapshot = { ...EMPTY, files: Object.fromEntries(Object.entries(snapshot.files).filter(([, file]) => !file.broken)) };
+      await store.setMeta('cursor', null);
+    }
   }
 
   /** Changes whose menus this phone reads and writes. */
@@ -67,6 +74,11 @@ export class GitHubStore {
     await this.store?.setMeta('household', household);
     const files = Object.fromEntries(Object.entries(this.#snapshot.files).filter(([path]) => !isPrivatePath(path)));
     await this.#keep({ ...this.#snapshot, commit: null, parent: null, files });
+  }
+
+  async renameHousehold(name) {
+    this.#household = { ...this.#household, name };
+    await this.store?.setMeta('household', this.#household);
   }
 
   async #request(method, path, { body, access = this.#access, accept = 'application/vnd.github+json', cache = 'no-store', allow = [] } = {}) {
@@ -133,6 +145,8 @@ export class GitHubStore {
     if (head === this.#snapshot.commit) return;
     if (head === this.#snapshot.parent) return; // GitHub has not caught up with our own last commit yet
     const { tree } = await (await this.#request('GET', this.#path(`/git/trees/${head}?recursive=1`))).json();
+    const relay = this.#household && tree.find((entry) => entry.path === relayPath(this.#household.id));
+    if (relay) throw new HouseholdMoved(await readRelay(this.device, this.#household.id, { ...this.#household.managers, ...this.#managers() }, (await this.#texts([relay.sha])).get(relay.sha)));
     const entries = tree.filter((entry) => entry.type === 'blob' && isDataPath(entry.path, this.#household?.id));
     const changed = entries.filter((entry) => this.#snapshot.files[entry.path]?.sha !== entry.sha);
     const texts = await this.#texts([...new Set(changed.map((entry) => entry.sha))]);
@@ -140,7 +154,7 @@ export class GitHubStore {
     for (const { path, sha } of entries) {
       if (!texts.has(sha)) { files[path] = this.#snapshot.files[path]; continue; }
       try {
-        files[path] = { sha, records: readFile(isPrivatePath(path) ? await unseal(this.#household, path, texts.get(sha)) : texts.get(sha)) };
+        files[path] = { sha, records: readFile(isPrivatePath(path) ? await unseal(this.#household, labelOf(path), texts.get(sha)) : texts.get(sha)) };
       } catch (error) {
         console.warn(`Unreadable file ignored: ${path}`, error);
         files[path] = { sha, records: this.#snapshot.files[path]?.records ?? [], broken: true };
@@ -232,18 +246,64 @@ export class GitHubStore {
     const parent = this.#snapshot.commit;
     const written = await Promise.all([...touched].map(async ([path, map]) => {
       const text = writeFile(map.values());
-      return { path, records: [...map.values()], content: isPrivatePath(path) ? await seal(this.#household, path, text) : text };
+      return { path, records: [...map.values()], content: isPrivatePath(path) ? await seal(this.#household, labelOf(path), text) : text };
     }));
-    const removed = this.#snapshot.oldMenus.map((path) => ({ path, mode: '100644', type: 'blob', sha: null }));
-    const base = await (await this.#request('GET', this.#path(`/git/commits/${parent}`))).json();
-    const tree = await (await this.#request('POST', this.#path('/git/trees'), { body: { base_tree: base.tree.sha, tree: [...written.map(({ path, content }) => ({ path, mode: '100644', type: 'blob', content })), ...removed] } })).json();
-    const commit = await (await this.#request('POST', this.#path('/git/commits'), { body: { message, tree: tree.sha, parents: [parent] } })).json();
-    const moved = await this.#request('PATCH', this.#path(`/git/refs/heads/${this.#access.branch}`), { body: { sha: commit.sha, force: false }, allow: [409, 422] });
-    if (!moved.ok) return false;
+    const commit = await this.#push([...written.map(({ path, content }) => ({ path, content })), ...this.#snapshot.oldMenus.map((path) => ({ path, content: null }))], message);
+    if (!commit) return false;
     const files = { ...this.#snapshot.files };
     for (const { path, records, content } of written) files[path] = { sha: await blobSha(content), records };
-    await this.#keep({ ...EMPTY, commit: commit.sha, parent, files });
+    await this.#keep({ ...EMPTY, commit, parent, files });
     return true;
+  }
+
+  /** Writes or deletes (null content) files in one commit; returns null when someone else was faster. */
+  async #push(changes, message) {
+    const parent = this.#snapshot.commit;
+    const base = await (await this.#request('GET', this.#path(`/git/commits/${parent}`))).json();
+    const entries = changes.map(({ path, content }) => ({ path, mode: '100644', type: 'blob', ...(content === null ? { sha: null } : { content }) }));
+    const tree = await (await this.#request('POST', this.#path('/git/trees'), { body: { base_tree: base.tree.sha, tree: entries } })).json();
+    const commit = await (await this.#request('POST', this.#path('/git/commits'), { body: { message, tree: tree.sha, parents: [parent] } })).json();
+    const moved = await this.#request('PATCH', this.#path(`/git/refs/heads/${this.#access.branch}`), { body: { sha: commit.sha, force: false }, allow: [409, 422] });
+    return moved.ok ? commit.sha : null;
+  }
+
+  // ---- Household ----
+  /** Public keys of the devices of the person who manages the household. */
+  #managers() {
+    const records = this.#records().filter((record) => !record.deleted);
+    const manager = records.find((record) => record.kind === 'house')?.data.manager;
+    return Object.fromEntries(records.filter((record) => record.kind === 'resident' && manager && fold(record.data.name) === fold(manager)).map((record) => [record.id, record.data.publicKey]));
+  }
+
+  /**
+   * Removes devices from the household: everything is encrypted again with a new key, which only the
+   * remaining devices receive. Returns the household to use from now on.
+   */
+  async replaceHousehold(removedIds) {
+    const old = this.#household;
+    for (let attempt = 0; ; attempt += 1) {
+      await this.#pull();
+      const current = Object.entries(this.#snapshot.files).filter(([path]) => isPrivatePath(path));
+      if (current.some(([, file]) => file.broken)) throw new Error('Un fichier du foyer est illisible. Restaure sa version précédente sur GitHub, puis réessaie.');
+      const records = current.flatMap(([, file]) => file.records).filter((record) => !record.deleted && !(record.kind === 'resident' && removedIds.includes(record.id)));
+      const next = { ...createHousehold(records.find((record) => record.kind === 'house')?.data.name ?? old.name), managers: { ...this.#managers(), [this.device.id]: this.device.publicKey } };
+      const files = new Map();
+      for (const record of records) {
+        const path = pathOf(record.kind, record.id, next.id);
+        files.set(path, [...(files.get(path) ?? []), record]);
+      }
+      const residents = records.filter((record) => record.kind === 'resident').map((record) => ({ id: record.id, publicKey: record.data.publicKey }));
+      // This phone is in the relay too: if it stops right after the commit, it finds its way like the others.
+      if (!residents.some(({ id }) => id === this.device.id)) residents.push({ id: this.device.id, publicKey: this.device.publicKey });
+      const changes = [
+        ...await Promise.all([...files].map(async ([path, content]) => ({ path, content: await seal(next, labelOf(path), writeFile(content)) }))),
+        ...current.map(([path]) => ({ path, content: null })),
+        { path: relayPath(old.id), content: await writeRelay(this.device, old.id, residents, next) },
+      ];
+      if (await this.#push(changes, "Mise à jour d'un foyer")) return next;
+      if (attempt + 1 >= MAX_ATTEMPTS) throw new ApiError(503, 'Beaucoup de changements arrivent en même temps. Réessaie dans un instant.');
+      await this.pause(300 * 2 ** attempt * (0.5 + Math.random()));
+    }
   }
 
   // ---- Photos ----

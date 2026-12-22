@@ -6,7 +6,7 @@ import { ShoppingItem } from './ShoppingItem.js';
 // Needed by recipes, never bought.
 const FREE = new Set(['eau']);
 
-/** Adds up the ingredients of a menu, grouped by supermarket aisle. */
+/** Adds up the ingredients of a menu, grouped by supermarket aisle. In each aisle, what is already in the basket goes last. */
 export class ShoppingList {
   /**
    * @param {MealPlan} plan
@@ -15,7 +15,7 @@ export class ShoppingList {
   constructor(plan, { recipe, ingredient, items = [] }) {
     const lines = new Map();
     this.missingRecipes = 0;
-    for (const meal of plan.meals) {
+    for (const meal of plan.listCleared ? [] : plan.meals) {
       const found = recipe(meal.recipeId);
       if (!found) { this.missingRecipes += 1; continue; }
       for (const { ingredientId, quantity, unit } of found.scaledIngredients(meal.servings)) {
@@ -42,7 +42,7 @@ export class ShoppingList {
 
     const titles = { ...AISLES, manual: 'Ajouté à la main', staples: 'À vérifier dans le placard' };
     this.groups = Object.entries(titles)
-      .map(([key, title]) => ({ key, title, lines: all.filter((line) => line.group === key).sort((a, b) => a.label.localeCompare(b.label, 'fr')) }))
+      .map(([key, title]) => ({ key, title, lines: all.filter((line) => line.group === key).sort((a, b) => a.checked - b.checked || a.label.localeCompare(b.label, 'fr')) }))
       .filter((group) => group.lines.length);
     this.total = all.length;
     this.remaining = all.filter((line) => !line.checked).length;

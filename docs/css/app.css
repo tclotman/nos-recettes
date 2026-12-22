@@ -175,9 +175,11 @@ fieldset { border: 0; margin: 0; padding: 0; display: grid; gap: 8px; }
 .meal-text { flex: 1; display: grid; gap: 2px; }
 .meal-text > a { font: 650 18px/1.2 var(--title); color: inherit; }
 .meal-tools { display: flex; align-items: center; gap: 4px; margin-top: 6px; }
-.plan { border-bottom: 1px solid var(--line); }
-.plan summary, .settings summary { display: flex; flex-wrap: wrap; gap: 2px 12px; justify-content: space-between; align-items: center; min-height: 54px; cursor: pointer; }
-.plan > ul { display: grid; gap: 8px; }
+.plan { border-bottom: 1px solid var(--line); display: flex; align-items: flex-start; gap: 6px; }
+.plan details { flex: 1; }
+.plan > .round { margin-top: 9px; color: var(--soft); }
+.plan summary, .settings summary { display: flex; gap: 2px 12px; justify-content: space-between; align-items: center; min-height: 54px; cursor: pointer; }
+.plan ul { display: grid; gap: 8px; }
 .plan .buttons { margin: 14px 0 18px; }
 
 .plan summary::after, .settings summary::after { content: ''; flex: none; width: 9px; height: 9px; margin: 0 6px 4px auto; border: solid var(--link); border-width: 0 2.5px 2.5px 0; transform: rotate(45deg); }

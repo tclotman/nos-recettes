@@ -7,6 +7,9 @@ import { MemoryStore } from '../docs/js/data/LocalStore.js';
 import { Repository } from '../docs/js/data/Repository.js';
 import { SyncClient } from '../docs/js/data/SyncClient.js';
 import { createHousehold } from '../docs/js/data/household.js';
+import { createDevice } from '../docs/js/data/relay.js';
+import { House, Resident } from '../docs/js/domain/Household.js';
+import { MENU_KINDS } from '../docs/js/domain/records.js';
 import { readInvitation, writeInvitation } from '../docs/js/data/invitation.js';
 import { Recipe } from '../docs/js/domain/Recipe.js';
 import { Ingredient } from '../docs/js/domain/Ingredient.js';
@@ -265,6 +268,126 @@ test('cooked recipes count as recent, and can be taken back', async () => {
   await theo.repository.toggleCooked('a', '2026-12-22');
   assert.equal(theo.repository.recentRecipeIds(21, today).size, 0);
   assert.equal(theo.repository.lastEaten('b'), '2026-11-20');
+});
+
+/** A phone that is signed in the list of its household, and follows it when it moves. */
+async function resident(github, name, household) {
+  const device = await phone(github, name, household);
+  device.api.device = await createDevice();
+  device.client.relocate = async (next) => {
+    device.moved = next;
+    await device.repository.resetHousehold((record) => next && record.dirty && MENU_KINDS.includes(record.kind));
+    await device.api.setHousehold(next ?? createHousehold('Seul'));
+  };
+  await device.sync();
+  if (!device.repository.house()) await device.repository.save('house', new House({ manager: name, name: household.name }));
+  await device.repository.save('resident', new Resident({ id: device.api.device.id, name, publicKey: device.api.device.publicKey }));
+  await device.sync();
+  device.menus = () => device.repository.plans().map((entry) => entry.name).sort();
+  device.expel = async (person) => {
+    await device.client.exclusive(async () => {
+      const next = await device.api.replaceHousehold(device.repository.residents().find((entry) => entry.name === person).devices);
+      await device.repository.resetHousehold((record) => record.dirty && MENU_KINDS.includes(record.kind));
+      await device.api.setHousehold(next);
+    });
+    assert.equal(await device.sync(), 'synced');
+  };
+  return device;
+}
+
+test('removing someone changes the key and everyone else follows by themselves', async () => {
+  const github = new FakeGitHub();
+  const house = createHousehold('Coloc');
+  const [theo, lea, zoe] = [await resident(github, 'Théo', house), await resident(github, 'Léa', house), await resident(github, 'Zoé', house)];
+  await theo.repository.save('plan', plan('Avant')); await theo.sync(); await lea.sync(); await zoe.sync();
+  assert.deepEqual(theo.repository.residents().map(({ name }) => name), ['Léa', 'Théo', 'Zoé']);
+  assert.equal(theo.repository.isManager(), true);
+  assert.equal(lea.repository.isManager(), false);
+
+  await theo.expel('Léa');
+  await theo.repository.save('plan', plan('Après')); await theo.sync();
+  await zoe.repository.save('plan', plan('De Zoé')); // written before Zoé hears about the change
+  assert.equal(await zoe.sync(), 'synced');
+  assert.equal(await lea.sync(), 'synced');
+  await theo.sync();
+  for (const device of [theo, zoe]) {
+    assert.deepEqual(device.menus(), ['Après', 'Avant', 'De Zoé']);
+    assert.deepEqual(device.repository.residents().map(({ name }) => name), ['Théo', 'Zoé']);
+    assert.equal(device.repository.house().manager, 'Théo');
+  }
+  assert.equal(lea.moved, null);
+  assert.deepEqual(lea.menus(), []);
+  assert.equal(theo.api.household.id, zoe.api.household.id);
+  assert.notEqual(theo.api.household.key, house.key);
+  // Nothing readable with the old key is left, and an old invitation leads nowhere.
+  assert.deepEqual(files(github, `foyers/${house.id}/`), [`foyers/${house.id}/suite.json`]);
+  const late = await phone(github, 'Léa', house);
+  late.api.device = await createDevice();
+  late.client.relocate = async (next) => { late.moved = next; await late.api.setHousehold(createHousehold('Seul')); };
+  await late.sync();
+  assert.equal(late.moved, null);
+});
+
+test('a phone switched off during several removals catches up', async () => {
+  const github = new FakeGitHub();
+  const house = createHousehold('Coloc');
+  const [theo, lea, sam, zoe] = [await resident(github, 'Théo', house), await resident(github, 'Léa', house), await resident(github, 'Sam', house), await resident(github, 'Zoé', house)];
+  await theo.sync(); await zoe.sync();
+  zoe.offline = true;
+  await zoe.repository.save('plan', plan('Hors ligne'));
+  await theo.expel('Léa'); await theo.expel('Sam');
+  zoe.offline = false;
+  assert.equal(await zoe.sync(), 'synced');
+  await theo.sync();
+  assert.deepEqual(theo.menus(), ['Hors ligne']);
+  assert.equal(zoe.api.household.id, theo.api.household.id);
+  await lea.sync(); await sam.sync();
+  assert.equal(lea.moved, null); assert.equal(sam.moved, null);
+});
+
+test('someone who does not manage the household cannot lead the others elsewhere', async () => {
+  const github = new FakeGitHub();
+  const house = createHousehold('Coloc');
+  const [theo, lea, zoe] = [await resident(github, 'Théo', house), await resident(github, 'Léa', house), await resident(github, 'Zoé', house)];
+  await theo.sync(); await lea.sync(); await zoe.sync();
+  await lea.expel('Théo');
+  await zoe.sync();
+  assert.equal(zoe.moved, null);
+  assert.notEqual(zoe.api.household.id, lea.api.household.id);
+});
+
+test('a removal succeeds while others are writing', async () => {
+  const github = new FakeGitHub();
+  const house = createHousehold('Coloc');
+  const [theo, , zoe] = [await resident(github, 'Théo', house), await resident(github, 'Léa', house), await resident(github, 'Zoé', house)];
+  await theo.sync(); await zoe.sync();
+  for (let i = 0; i < 5; i += 1) await zoe.repository.save('plan', plan(`Zoé ${i}`));
+  await Promise.all([theo.expel('Léa'), zoe.sync()]);
+  await zoe.sync(); await theo.sync();
+  assert.equal(theo.menus().length, 5);
+  assert.deepEqual(zoe.menus(), theo.menus());
+});
+
+test('a shopping list is emptied in one go, for everyone, and can come back', async () => {
+  const github = new FakeGitHub();
+  const [theo, lea] = [await phone(github, 'Théo'), await phone(github, 'Léa')];
+  const soup = recipe('Soupe', { ingredients: ['carotte', 'navet', 'oignon'].map((ingredientId) => ({ ingredientId, quantity: 1, unit: 'kg' })) });
+  await theo.repository.saveRecipe(soup);
+  const menu = plan('Semaine', soup.id);
+  await theo.repository.save('plan', menu);
+  await theo.repository.save('item', new ShoppingItem({ planId: menu.id, label: 'Pain' }));
+  const list = (device) => device.repository.shoppingList(device.repository.get('plan', menu.id));
+  const labels = (device) => list(device).groups[0].lines.map(({ label }) => label);
+  await theo.repository.toggleItem(list(theo).groups[0].lines[0], menu.id);
+  assert.deepEqual(labels(theo), ['navet', 'oignon', 'carotte']);
+  await theo.sync(); await lea.sync();
+  assert.deepEqual(labels(lea), ['navet', 'oignon', 'carotte']);
+  await lea.repository.clearShopping(lea.repository.get('plan', menu.id)); await lea.sync(); await theo.sync();
+  assert.equal(list(theo).total, 0);
+  assert.equal(theo.repository.plans().length, 1);
+  await theo.repository.restoreShopping(theo.repository.get('plan', menu.id)); await theo.sync(); await lea.sync();
+  assert.deepEqual(labels(lea), ['carotte', 'navet', 'oignon']);
+  assert.equal(list(lea).total, 3);
 });
 
 test('invitations', () => {
