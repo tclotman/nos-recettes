@@ -48,6 +48,14 @@ La clé se trouve uniquement dans les téléphones du foyer et dans son invitati
 
 La personne qui a créé le foyer le gère : elle peut le renommer et en retirer quelqu'un (Réglages). Le foyer reçoit alors une nouvelle clé, transmise automatiquement aux téléphones qui restent (`relay.js`). La personne retirée garde les recettes, mais ne peut plus lire la suite des menus. Ce qu'elle a déjà pu lire ne peut pas être repris. Les anciennes invitations du foyer ne marchent plus : copie la nouvelle.
 
+## Les catalogues
+
+Un catalogue est une sélection de recettes, propre à un foyer et chiffrée comme ses menus (`catalogues.json`). Toutes les personnes du foyer peuvent le modifier. On le remplit en bloc (toutes les recettes, les végétariennes, les plats, celles ajoutées par une personne...) ou une par une, et on le choisit dans Menu pour tirer les repas. Les recettes retirées à la main sont retenues : un nouvel ajout en bloc ne les remet pas. Les recettes ajoutées plus tard à l'app n'entrent pas toutes seules dans un catalogue : elles apparaissent dans « À ajouter ».
+
+## Qui a ajouté une recette
+
+Chaque fiche porte le prénom de la personne qui l'a ajoutée (`createdBy`). Il s'affiche sur la recette, sert de filtre (« Par Théo ») et permet de créer un catalogue. Pour un lot de recettes ajouté directement dans le dépôt, c'est ce champ qui donne l'étiquette du lot. Attention : c'est aussi sous ce prénom que les recettes peuvent être corrigées.
+
 ## Ce que chacun peut faire
 
 - Ajouter des recettes : tout le monde.

@@ -5,6 +5,7 @@
 //   foyers/<household>/<menu>.json   a menu, its ticks and extra lines        encrypted
 //   foyers/<household>/cuisine.json  recipes cooked outside a menu            encrypted
 //   foyers/<household>/membres.json  name, manager and devices                encrypted
+//   foyers/<household>/catalogues.json  selections of recipes             encrypted
 //   foyers/<household>/suite.json    where the household moved, see relay.js  sealed for each device
 import { HOUSEHOLD_KINDS } from '../domain/records.js';
 
@@ -22,13 +23,14 @@ export function pathOf(kind, id, householdId) {
     case 'item': return `foyers/${householdId}/${id.split(':')[0]}.json`;
     case 'cooked': return `foyers/${householdId}/cuisine.json`;
     case 'house': case 'resident': return `foyers/${householdId}/membres.json`;
+    case 'collection': return `foyers/${householdId}/catalogues.json`;
     default: throw new Error(`Unknown kind: ${kind}`);
   }
 }
 
 export const relayPath = (householdId) => `foyers/${householdId}/suite.json`;
-/** Text authenticated with a file. The members' one differs, so that phones without this feature skip it. */
-export const labelOf = (path) => (path.endsWith('/membres.json') ? `members ${path}` : path);
+/** Text authenticated with a file. It differs for files added later, so that phones without the feature skip them. */
+export const labelOf = (path) => (path.endsWith('/membres.json') ? `members ${path}` : path.endsWith('/catalogues.json') ? `collections ${path}` : path);
 
 /** Files this phone reads: the shared ones and those of its own household. */
 export const isDataPath = (path, householdId) => path === INGREDIENTS || /^recettes\/[^/]+\.json$/.test(path)

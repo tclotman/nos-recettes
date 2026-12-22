@@ -32,7 +32,7 @@ function check({ kind, id, data, deleted }) {
   return { data: JSON.parse(JSON.stringify(entity)), references: kind === 'recipe' ? entity.ingredients.map((line) => line.ingredientId) : [] };
 }
 
-const EMPTY = { layout: 3, commit: null, parent: null, files: {}, oldMenus: [] };
+const EMPTY = { layout: 4, commit: null, parent: null, files: {}, oldMenus: [] };
 
 /**
  * Uses a private GitHub repository as the shared database.
@@ -43,6 +43,7 @@ export class GitHubStore {
   #access = null; // {repo, token, branch}
   #household = null; // {id, name, key}
   #snapshot = { ...EMPTY }; // files: path -> {sha, records}
+  #fresh = new Set(); // records found in changed files and not handed over yet
 
   constructor({ fetcher = (...args) => fetch(...args), pause = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); }) } = {}) {
     this.fetcher = fetcher;
@@ -160,6 +161,10 @@ export class GitHubStore {
         files[path] = { sha, records: this.#snapshot.files[path]?.records ?? [], broken: true };
       }
     }
+    for (const { path } of changed) {
+      const known = new Map((this.#snapshot.files[path]?.records ?? []).map((record) => [`${record.kind}/${record.id}`, record.rev]));
+      for (const { kind, id, rev } of files[path].records) if (known.get(`${kind}/${id}`) !== rev) this.#fresh.add(`${kind}/${id}`);
+    }
     const oldMenus = tree.filter((entry) => entry.type === 'blob' && isOldMenuPath(entry.path)).map((entry) => entry.path);
     await this.#keep({ ...EMPTY, commit: head, files, oldMenus });
   }
@@ -182,9 +187,12 @@ export class GitHubStore {
       const { results, touched, message } = this.#prepare(checked, author);
       if ((!touched.size && !this.#snapshot.oldMenus.length) || await this.#commit(touched, message)) {
         const last = this.#lastRevisions();
+        // Revision numbers are not enough: a file added by hand, or by an older app, may carry a low one.
+        const fresh = this.#fresh;
+        this.#fresh = new Set();
         return {
           results,
-          records: this.#records().filter((record) => record.rev > ((isPrivateKind(record.kind) ? seen.private : seen.shared) ?? 0)),
+          records: this.#records().filter((record) => record.rev > ((isPrivateKind(record.kind) ? seen.private : seen.shared) ?? 0) || fresh.has(`${record.kind}/${record.id}`)),
           cursor: { shared: Math.max(seen.shared, last.shared), household: this.#household.id, private: Math.max(seen.private ?? 0, last.private) },
         };
       }

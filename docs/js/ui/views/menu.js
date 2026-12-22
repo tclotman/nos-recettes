@@ -5,9 +5,10 @@ import { MealPlan } from '../../domain/MealPlan.js';
 import { MealPlanner } from '../../domain/MealPlanner.js';
 import { localDate, readableDate } from '../../domain/text.js';
 import { facts } from './recipes.js';
+import { collectionSelect } from './collections.js';
 
 const RECENT_DAYS = 21;
-const DEFAULTS = { count: 4, vegetarianCount: 2, servings: 2, course: 'main', season: 'current', completeMeal: false, avoidRecent: true };
+const DEFAULTS = { count: 4, vegetarianCount: 2, servings: 2, course: 'main', season: 'current', completeMeal: false, avoidRecent: true, collectionId: null };
 
 /** The menu being prepared stays on this phone until it is saved and shared. */
 export class MenuDraft {
@@ -24,7 +25,7 @@ export class MenuDraft {
     return { course: course || null, season: season === 'current' ? currentSeason() : season || null, completeMeal };
   }
 
-  planner() { return new MealPlanner(this.app.repository.recipes()); }
+  planner() { return new MealPlanner(this.app.repository.recipesOf(this.request.collectionId)); }
   recent() { return this.request.avoidRecent ? this.app.repository.recentRecipeIds(RECENT_DAYS) : new Set(); }
 
   draw() {
@@ -71,7 +72,10 @@ export function menuView(app) {
   const select = (id, label, options, value, onchange) => field(label, h('select', { id, onchange: (event) => onchange(event.target.value) }, Object.entries(options).map(([key, text]) => h('option', { value: key, selected: key === value }, text))));
   const line = (label, control) => h('div', { class: 'line' }, h('span', null, label), control);
 
+  const collection = collectionSelect(app, { id: 'menu-collection', value: request.collectionId ?? '', onchange: (id) => planner.setRequest({ collectionId: id }) });
+
   const form = h('section', { class: 'request' },
+    field('Tirer dans', collection.node), h('a', { class: 'manage', href: '#catalogues' }, 'Créer ou modifier un catalogue'),
     line('Nombre de repas', stepper({ id: 'meal-count', label: 'repas', value: request.count, min: 1, max: 21, onchange: (value) => { planner.setRequest({ count: value }); vegetarian.setLimit(value); } })),
     line('dont végétariens, au moins', vegetarian),
     line('Personnes', stepper({ id: 'people', label: 'personnes', value: request.servings, min: 1, onchange: (value) => planner.setRequest({ servings: value }) })),
@@ -120,6 +124,7 @@ export function menuView(app) {
   }
 
   function update() {
+    collection.refresh();
     drawResult();
     if (!history.querySelector('details[open]')) drawHistory();
   }

@@ -11,6 +11,7 @@ import { fold } from './domain/text.js';
 import { h, icon } from './ui/dom.js';
 import { plate } from './ui/plate.js';
 import { recipesView, recipeView } from './ui/views/recipes.js';
+import { collectionsView, collectionView } from './ui/views/collections.js';
 import { recipeFormView } from './ui/views/recipeForm.js';
 import { addView } from './ui/views/add.js';
 import { MenuDraft, menuView } from './ui/views/menu.js';
@@ -20,7 +21,7 @@ import { joinView, settingsView } from './ui/views/settings.js';
 const TABS = { recettes: ['Recettes', 'book'], menu: ['Menu', 'menu'], courses: ['Courses', 'cart'], reglages: ['Réglages', 'gear'] };
 const ROUTES = [
   [/^recette-(.+)$/, recipeView], [/^modifier-(.+)$/, recipeFormView], [/^nouvelle$/, recipeFormView], [/^ajouter$/, addView],
-  [/^menu$/, menuView], [/^courses$/, shoppingView], [/^reglages$/, settingsView], [/^/, recipesView],
+  [/^catalogues$/, collectionsView], [/^catalogue-(.+)$/, collectionView], [/^menu$/, menuView], [/^courses$/, shoppingView], [/^reglages$/, settingsView], [/^/, recipesView],
 ];
 const SYNC_EVERY = 60_000;
 const SYNC_AFTER_CHANGE = 2_500; // groups several ticks into one commit
@@ -329,6 +330,14 @@ export class App {
     await this.repository.removePlan(plan);
     if (this.state.planId === plan.id) this.state.planId = null;
     this.toast('Menu supprimé.');
+    return true;
+  }
+
+  /** Asks first, then deletes a catalogue. Returns whether it was deleted. */
+  async deleteCollection(collection) {
+    if (!await this.confirm(`Supprimer « ${collection.name} » ?`, 'Le catalogue disparaîtra pour tout ton foyer. Ses recettes restent dans l\'app.', 'Supprimer', true)) return false;
+    await this.repository.remove('collection', collection.id);
+    this.toast('Catalogue supprimé.');
     return true;
   }
 

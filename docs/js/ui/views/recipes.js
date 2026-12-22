@@ -1,8 +1,10 @@
-import { h, icon, chip, stepper, busy } from '../dom.js';
+import { h, icon, stepper, check, fill, busy } from '../dom.js';
+import { newFilterState, recipeFilter } from '../recipeFilter.js';
+import { collectionSelect, countRecipes } from './collections.js';
 import { COURSES, Recipe } from '../../domain/Recipe.js';
-import { SEASONS, currentSeason } from '../../domain/seasons.js';
+import { SEASONS } from '../../domain/seasons.js';
 import { formatQuantity } from '../../domain/units.js';
-import { fold, capitalize, localDate, readableDate } from '../../domain/text.js';
+import { capitalize, localDate, readableDate } from '../../domain/text.js';
 
 export function duration(minutes) {
   if (!minutes) return '';
@@ -13,78 +15,62 @@ export function duration(minutes) {
 
 export const facts = (recipe) => [recipe.courses.map((course) => COURSES[course]).join(', '), recipe.vegetarian && 'végétarien', recipe.completeMeal && 'repas complet', duration(recipe.totalMinutes)].filter(Boolean).join(', ');
 
-export function recipeRow(app, recipe, extra) {
+export function recipeRow(app, recipe, extra, remark) {
   const record = app.repository.record('recipe', recipe.id);
+  const author = app.repository.authorOf(recipe.id);
   return h('li', { class: 'row' },
     h('a', { href: `#recette-${recipe.id}` }, app.picture(recipe),
       h('span', { class: 'row-text' },
         h('strong', null, recipe.title, app.isNew(record) && h('span', { class: 'badge' }, 'Nouveau')),
-        h('small', null, facts(recipe)))),
+        h('small', null, facts(recipe), author && `, par ${author}`), remark && h('small', null, h('strong', { class: 'remark' }, remark)))),
     extra);
 }
 
-const FILTERS = {
-  main: { label: 'Plats', criteria: { course: 'main' } },
-  dessert: { label: 'Desserts', criteria: { course: 'dessert' } }, lunch: { label: 'Lunch', criteria: { course: 'lunch' } },
-  breakfast: { label: 'Petit-déjeuner', criteria: { course: 'breakfast' } }, starter: { label: 'Entrées et apéro', criteria: { course: 'starter' } }, side: { label: 'Accompagnements', criteria: { course: 'side' } },
-  vegetarian: { label: 'Végétarien', criteria: { vegetarian: true } }, complete: { label: 'Repas complet', criteria: { completeMeal: true } },
-  season: { label: 'De saison', criteria: { season: currentSeason() } }, quick: { label: '30 min max', criteria: { maxMinutes: 30 } },
-};
-
 export function recipesView(app) {
-  const state = app.state.recipes ??= { query: '', filters: new Set() };
+  const state = app.state.recipes ??= newFilterState();
+  const chosen = () => { const id = app.preferences.get('recipes-collection'); return app.repository.get('collection', id) ? id : null; };
+  const choose = (id) => { app.preferences.set('recipes-collection', id); update(); };
+  const filter = recipeFilter(app, state, () => update());
   const list = h('div');
+  const select = collectionSelect(app, { id: 'collection', value: chosen() ?? '', counts: false, onchange: choose });
+  const all = h('button', { type: 'button', class: 'button', onclick: () => { choose(null); app.render(); } }, 'Chercher dans toutes les recettes');
 
   function update() {
-    const words = fold(state.query).split(' ').filter(Boolean);
-    const all = app.repository.recipes();
-    const courses = [...state.filters].filter((key) => FILTERS[key].criteria.course);
-    const others = [...state.filters].filter((key) => !FILTERS[key].criteria.course);
-    const shown = all.filter((recipe) => {
-      const content = fold([recipe.title, ...recipe.tags, ...recipe.ingredients.map((line) => app.repository.ingredientName(line.ingredientId))].join(' '));
-      return words.every((word) => content.includes(word))
-        && (!courses.length || courses.some((key) => recipe.matches(FILTERS[key].criteria)))
-        && others.every((key) => recipe.matches(FILTERS[key].criteria));
-    });
-    list.replaceChildren(
-      !all.length ? h('div', { class: 'empty' }, h('h2', null, 'Pas encore de recette'), h('p', null, 'Ajoute la première à la main, depuis un site ou depuis un PDF.'), h('a', { class: 'button primary', href: '#ajouter' }, 'Ajouter une recette'))
-        : !shown.length ? h('div', { class: 'empty' }, h('h2', null, 'Aucune recette trouvée'), h('p', null, 'Enlève un filtre ou cherche un autre mot.'))
-          : h('div', null, h('p', { class: 'count' }, `${shown.length} recette${shown.length > 1 ? 's' : ''}`), h('ul', { class: 'rows' }, shown.map((recipe) => recipeRow(app, recipe)))),
+    select.refresh();
+    const total = app.repository.recipes().length;
+    const inside = app.repository.recipesOf(chosen());
+    const shown = filter.apply(inside);
+    fill(list,
+      !total ? h('div', { class: 'empty' }, h('h2', null, 'Pas encore de recette'), h('p', null, 'Ajoute la première à la main, depuis un site ou depuis un PDF.'), h('a', { class: 'button primary', href: '#ajouter' }, 'Ajouter une recette'))
+        : !shown.length ? h('div', { class: 'empty' }, h('h2', null, 'Aucune recette trouvée'), h('p', null, filter.isActive() ? 'Enlève un filtre ou cherche un autre mot.' : 'Ce catalogue est vide.'), chosen() && all)
+          : h('div', null, h('p', { class: 'count' }, countRecipes(shown.length)), h('ul', { class: 'rows' }, shown.map((recipe) => recipeRow(app, recipe)))),
     );
   }
-
-  const search = h('input', { type: 'search', id: 'search', placeholder: 'Titre, ingrédient ou étiquette', 'aria-label': 'Chercher une recette', value: state.query, oninput: (event) => { state.query = event.target.value; update(); } });
-  const filters = h('div', { class: 'chips scroll' }, Object.entries(FILTERS).map(([key, { label }]) => {
-    const button = chip(label, state.filters.has(key), () => {
-      if (state.filters.has(key)) state.filters.delete(key); else state.filters.add(key);
-      button.setAttribute('aria-pressed', String(state.filters.has(key)));
-      update();
-    });
-    return button;
-  }));
   update();
   return {
     title: 'Recettes', tab: 'recettes', update,
     action: h('a', { class: 'button primary', href: '#ajouter' }, icon('plus'), 'Ajouter'),
-    header: h('div', { class: 'head-tools' }, search, filters),
-    node: list,
+    header: filter.node,
+    node: h('div', null, h('div', { class: 'scope' }, select.node, h('a', { class: 'button', href: '#catalogues' }, 'Catalogues')), list),
   };
 }
 
 export function recipeView(app, id) {
   const node = h('div', { class: 'recipe' });
   let servings = null;
+  let sorting = false; // the list of catalogues is open
 
   function update() {
     const recipe = app.repository.get('recipe', id);
     if (!recipe) { node.replaceChildren(h('div', { class: 'empty' }, h('h2', null, "Cette recette n'existe plus"), h('a', { class: 'button', href: '#recettes' }, 'Voir les recettes'))); return; }
     const record = app.repository.record('recipe', id);
+    const collections = app.repository.collections();
     const today = localDate();
     const cookedToday = Boolean(app.repository.get('cooked', `${id}:${today}`));
     const lastEaten = app.repository.lastEaten(id);
     servings ??= recipe.servings;
     const lines = h('ul', { class: 'ingredients' });
-    const fill = () => {
+    const drawLines = () => {
       let group = '';
       lines.replaceChildren(...recipe.scaledIngredients(servings).flatMap((line) => {
         const heading = (line.group ?? '') !== group && line.group ? [h('li', { class: 'group' }, h('h3', null, line.group))] : [];
@@ -93,7 +79,7 @@ export function recipeView(app, id) {
           h('span', null, line.label || app.repository.ingredientName(line.ingredientId), line.note && h('small', null, ` ${line.note}`)))];
       }));
     };
-    fill();
+    drawLines();
     const source = recipe.sourceUrl && new URL(recipe.sourceUrl).hostname.replace(/^www\./, '');
     node.replaceChildren(
       h('div', { class: 'recipe-hero' }, app.picture(recipe, true)),
@@ -102,14 +88,17 @@ export function recipeView(app, id) {
         recipe.intro && h('p', null, recipe.intro),
         h('p', { class: 'facts' }, capitalize(facts(recipe)), recipe.restMinutes ? `, plus ${duration(recipe.restMinutes)} de repos` : ''),
         h('p', { class: 'facts' }, recipe.seasons.length ? `Saison : ${recipe.seasons.map((season) => SEASONS[season].toLowerCase()).join(', ')}` : "Convient toute l'année"),
-        recipe.tags.length > 0 && h('p', { class: 'tags' }, recipe.tags.map((tag) => h('span', null, tag))),
+        (record.createdBy || recipe.tags.length > 0) && h('p', { class: 'tags' }, record.createdBy && h('span', { class: 'by' }, `Par ${record.createdBy}`), recipe.tags.map((tag) => h('span', null, tag))),
         h('button', { class: 'button primary wide', onclick: () => { app.planner.add(recipe, servings); app.toast('Ajoutée au menu en préparation.', 'Voir le menu', '#menu'); } }, 'Ajouter au menu'),
         h('button', { class: 'button wide', 'aria-pressed': String(cookedToday), onclick: busy(async () => {
           await app.repository.toggleCooked(id, today);
           app.toast(cookedToday ? "Retirée de l'historique de ton foyer." : "Ajoutée à l'historique de ton foyer.");
         }, app.fail) }, cookedToday ? "Cuisinée aujourd'hui, annuler" : "Je l'ai cuisinée"),
         lastEaten && h('p', { class: 'facts' }, `Dernière fois dans ton foyer : ${lastEaten === today ? "aujourd'hui" : readableDate(lastEaten)}`),
-        h('div', { class: 'section-head' }, h('h2', null, 'Ingrédients'), h('div', { class: 'for' }, h('span', null, 'Personnes'), stepper({ id: 'servings', label: 'personnes', value: servings, min: 1, onchange: (value) => { servings = value; fill(); } }))),
+        collections.length > 0 && h('details', { class: 'sorting', open: sorting, ontoggle: (event) => { sorting = event.target.open; } },
+          h('summary', null, h('span', null, h('strong', null, 'Catalogues'), h('small', null, ` ${collections.filter((entry) => entry.has(id)).map((entry) => entry.name).join(', ') || 'aucun'}`))),
+          collections.map((entry) => check(`collection-${entry.id}`, entry.name, entry.has(id), (on) => app.repository.changeCollection(entry.id, (latest) => (on ? latest.with([id]) : latest.without([id]))).catch(app.fail)))),
+        h('div', { class: 'section-head' }, h('h2', null, 'Ingrédients'), h('div', { class: 'for' }, h('span', null, 'Personnes'), stepper({ id: 'servings', label: 'personnes', value: servings, min: 1, onchange: (value) => { servings = value; drawLines(); } }))),
         recipe.yieldNote && h('p', { class: 'facts' }, `Recette d'origine : ${recipe.yieldNote}`),
         lines,
         recipe.steps.length > 0 && [h('h2', null, 'Préparation'), h('ol', { class: 'steps' }, recipe.steps.map((step) => (/^.{1,60}:$/.test(step) ? h('li', { class: 'group' }, h('h3', null, step.replace(/\s*:$/, ''))) : h('li', null, step))))],

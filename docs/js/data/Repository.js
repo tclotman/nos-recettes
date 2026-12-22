@@ -14,6 +14,7 @@ import { fold } from '../domain/text.js';
 export class Repository extends EventTarget {
   #records = Object.fromEntries(KIND_ORDER.map((kind) => [kind, new Map()]));
   #entities = Object.fromEntries(KIND_ORDER.map((kind) => [kind, new Map()]));
+  #editing = Promise.resolve(); // changes to collections, one after the other
 
   constructor(store, memberName = () => '') {
     super();
@@ -40,6 +41,16 @@ export class Repository extends EventTarget {
   record(kind, id) { return this.#records[kind].get(id); }
   recipes() { return this.all('recipe').sort((a, b) => a.title.localeCompare(b.title, 'fr')); }
   plans() { return this.all('plan').sort((a, b) => b.date.localeCompare(a.date) || this.record('plan', b.id).createdAt.localeCompare(this.record('plan', a.id).createdAt)); }
+  collections() { return this.all('collection').sort((a, b) => a.name.localeCompare(b.name, 'fr')); }
+
+  /** Recipes of a collection, or all of them when there is none (any more) with this id. */
+  recipesOf(collectionId) {
+    const collection = collectionId && this.get('collection', collectionId);
+    if (!collection) return this.recipes();
+    const chosen = new Set(collection.recipeIds);
+    return this.recipes().filter((recipe) => chosen.has(recipe.id));
+  }
+
   ingredientName(id) { return this.get('ingredient', id)?.name ?? id.replaceAll('-', ' '); }
 
   shoppingList(plan) {
@@ -63,6 +74,23 @@ export class Repository extends EventTarget {
   /** Last day the recipe was cooked or on a menu, as YYYY-MM-DD. */
   lastEaten(recipeId) {
     return this.#eaten().filter((meal) => meal.recipeId === recipeId).map(({ date }) => date).sort().at(-1) ?? null;
+  }
+
+  /** Name of the person who added the recipe. It is also what a batch imported for someone is labelled with. */
+  authorOf(recipeId) { return this.record('recipe', recipeId)?.createdBy?.trim() ?? ''; }
+
+  isBy(recipeId, name) { return fold(this.authorOf(recipeId)) === fold(name); }
+
+  /** Everyone who added recipes, the most generous first: [{name, count}]. */
+  authors() {
+    const people = new Map();
+    for (const { id } of this.all('recipe')) {
+      const name = this.authorOf(id);
+      if (!name) continue;
+      if (!people.has(fold(name))) people.set(fold(name), { name, count: 0 });
+      people.get(fold(name)).count += 1;
+    }
+    return [...people.values()].sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'fr'));
   }
 
   /** Recipes can only be corrected by the person who added them. */
@@ -131,6 +159,17 @@ export class Repository extends EventTarget {
   }
 
   restoreShopping(plan) { return this.save('plan', new MealPlan({ ...plan, listCleared: false })); }
+
+  /** Applies a change to the latest state of a collection, so that quick taps never undo each other. */
+  changeCollection(id, change) {
+    const run = this.#editing.then(() => {
+      const collection = this.get('collection', id);
+      if (!collection) throw new Error("Ce catalogue n'existe plus.");
+      return this.save('collection', change(collection));
+    });
+    this.#editing = run.catch(() => {});
+    return run;
+  }
 
   toggleItem(line, planId) {
     return this.save('item', new ShoppingItem({ id: line.id, planId, label: line.manual ? line.label : null, checked: !line.checked }));
